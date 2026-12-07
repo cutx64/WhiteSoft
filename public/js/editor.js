@@ -6,7 +6,8 @@ import { clamp, clone, argbToRgba, argbToHex, hexToArgb, argbAlpha } from './uti
 import {
   T, elementBounds, localBounds, elementCenter, translateElement, scaleElement,
   rotateElement, hitTest, intersectsRect, insideLasso, IS_OBJECT, elementPoints,
-  STICKY_RADIUS,
+  STICKY_RADIUS, annotToggleRect, annotHeaderHeight, annotBoardDoc, annotBoardRect,
+  annotOpenHeight, ANNOT_PAGE_W, ANNOT_PAGE_H,
 } from './elements.js';
 import { SceneRenderer, screenToWorld, worldToScreen } from './render.js';
 import { History } from './history.js';
@@ -103,6 +104,8 @@ export class Editor {
      */
     this.locked = false;
     this.onLockedAction = null;
+    this.onRenameAnnotation = null;
+    this.onAfterRender = null;
     this.onChange = null;
     this.onContentChange = null;
     this.onSelectionChange = null;
@@ -114,7 +117,30 @@ export class Editor {
 
     this.#bindEvents();
     this.resize();
-    window.addEventListener('scroll', () => this.refreshCanvasRect(), true);
+    this._onScroll = () => this.refreshCanvasRect();
+    window.addEventListener('scroll', this._onScroll, true);
+  }
+
+  /**
+   * Let go of everything outside this editor.
+   *
+   * A second editor is created for every open annotation, and those come and
+   * go as the board is panned; without this the scroll listener of each one
+   * would outlive its canvas.
+   */
+  destroy() {
+    window.removeEventListener('scroll', this._onScroll, true);
+    if (this._frame) cancelAnimationFrame(this._frame);
+    this._frame = null;
+    this.onChange = null;
+    this.onContentChange = null;
+    this.onSelectionChange = null;
+    this.onToolChange = null;
+    this.onCameraChange = null;
+    this.onAfterRender = null;
+    this.onLockedAction = null;
+    this.onRenameAnnotation = null;
+    this.inline = null;
   }
 
   /* ---------------------------------------------------------------- *
@@ -228,7 +254,8 @@ export class Editor {
   requestRender() {
     if (this._renderScheduled) return;
     this._renderScheduled = true;
-    requestAnimationFrame(() => {
+    this._frame = requestAnimationFrame(() => {
+      this._frame = null;
       this._renderScheduled = false;
       this.draw();
     });
@@ -297,6 +324,9 @@ export class Editor {
     };
     this.renderer.render(s);
     this.syncPdf();
+    // Anything that floats over the canvas and has to stay glued to a world
+    // position hears about it here, once per painted frame.
+    this.onAfterRender?.();
     // The renderer never asks for a frame of its own, so a rebuild it postponed
     // has to be requested again once the gesture is over.  A rebuild it wanted
     // while nothing was in flight has already happened, which keeps this from
@@ -877,8 +907,26 @@ export class Editor {
     return { x: tl.x, y: tl.y, w: br.x - tl.x, h: br.y - tl.y };
   }
 
-  /** Snapshot the current page elements for a compound edit. */
-  snapshot() { return clone({ elements: this.page.elements, pdfPages: this.page.pdfPages }); }
+  /**
+   * Snapshot the current page elements for a compound edit.
+   *
+   * An annotation's little board is **shared** with the snapshot rather than
+   * copied.  Its content changes outside this undo stack — the note has an
+   * editor of its own, and every stroke in it is an edit to that document — so a
+   * snapshot that carried a copy would put a stale drawing back the moment the
+   * user undid something else on the page, and a note deleted and brought back
+   * with Ctrl+Z would come back as it was however long ago the snapshot was
+   * taken.  Everything else is copied as it always was.
+   */
+  snapshot() {
+    const snap = clone({ elements: this.page.elements, pdfPages: this.page.pdfPages });
+    snap.elements.forEach((c, i) => {
+      if (c.type !== T.ANNOT) return;
+      const live = this.page.elements[i];
+      if (live && live.board) c.board = live.board;
+    });
+    return snap;
+  }
 
   /** Push a history entry that restores a snapshot taken before an edit. */
   commitSnapshot(before, label) {
@@ -909,10 +957,80 @@ export class Editor {
       if (i >= 0) keepIdx.add(i);
     }
     this.page.elements = clone(snap.elements);
+    // A note's board is the one object a snapshot does not own, see `snapshot`:
+    // hand the restored copy back the very board the snapshot holds, so the
+    // drawing that was made last is the drawing that comes back.
+    this.page.elements.forEach((c, i) => {
+      if (c.type !== T.ANNOT) return;
+      const src = snap.elements[i];
+      if (src && src.board) c.board = src.board;
+    });
     this.page.pdfPages = clone(snap.pdfPages);
     this.selection = new Set([...keepIdx].map((i) => this.page.elements[i]).filter(Boolean));
     this.loadPageResources();
     this.invalidate();
+  }
+
+  /* ---- annotations ---- */
+  /**
+   * The annotation whose open/close button is under a world point, if any.
+   *
+   * The search runs from the top of the page down, and stops at the first
+   * annotation that covers the point: a button belongs to the note it is drawn
+   * on, so a note underneath cannot steal the click.
+   */
+  annotToggleAt(p) {
+    const tol = 2 / this.camera.zoom;
+    const list = this.page.elements;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const e = list[i];
+      if (e.type !== T.ANNOT || e.hidden) continue;
+      if (!elementBounds(e).expand(tol).containsPoint(p.x, p.y)) continue;
+      const t = annotToggleRect(e);
+      return t.expand(tol).containsPoint(p.x, p.y) ? e : null;
+    }
+    return null;
+  }
+
+  /**
+   * Open or close an annotation.
+   *
+   * Opening is how a locked board is *read*, so this one is allowed while the
+   * board is locked: it changes the footprint of the note, not the content.  The
+   * little board inside it is locked with the board it lives on, so nothing can
+   * be written into it while the board is locked.
+   */
+  /** Ask the UI layer to rename an annotation; the dialog is not the editor's. */
+  renameAnnotation(e) {
+    if (e && e.type === T.ANNOT) this.onRenameAnnotation?.(e);
+  }
+
+  toggleAnnotation(e) {
+    if (!e || e.type !== T.ANNOT) return;
+    annotBoardDoc(e);
+    const b = localBounds(e);
+    const header = annotHeaderHeight(e);
+    const closed = new Rect(b.x, b.y, b.w, header);
+    // The board is inset in the note's frame, so the open height carries the gap
+    // on both sides of it as well.
+    const opened = new Rect(b.x, b.y, b.w, annotOpenHeight(e));
+    const wasOpen = !!e.expanded;
+    const open = !wasOpen;
+    const set = (isOpen) => {
+      const next = isOpen ? opened : closed;
+      const before = elementBounds(e);
+      e.expanded = isOpen;
+      e.bounds = next.toString();
+      this.invalidate(before);
+      this.invalidate(elementBounds(e));
+      this.onSelectionChange?.();
+      this.onContentChange?.();
+      this.onChange?.();
+      this.requestRender();
+    };
+    set(open);
+    this.history.push(open ? '展开注释' : '收起注释',
+      () => set(wasOpen), () => set(open));
   }
 
   /* ---- selection helpers ---- */
@@ -1596,6 +1714,12 @@ export class Editor {
     if (this.spaceDown) { this.canvas.style.cursor = 'grab'; return; }
     const r = this.rulerAt(sp);
     if (r) { this.canvas.style.cursor = r === 'rotate' ? 'grab' : 'move'; return; }
+    // The open/close button of an annotation is a button wherever the pointer
+    // is: it says so with the pointer cursor even on a locked board.
+    if (this.currentTool === TOOLS.select || this.currentTool === TOOLS.marquee) {
+      const wp = this.screenToWorld(sp.x, sp.y);
+      if (this.annotToggleAt(wp)) { this.canvas.style.cursor = 'pointer'; return; }
+    }
     this.canvas.style.cursor = this.currentTool?.cursor || 'default';
   }
 
@@ -1609,10 +1733,10 @@ export class Editor {
 const TINTABLE = new Set([
   T.INK, T.HIGHLIGHTER, T.LINE, T.RECT, T.ELLIPSE, T.ARROW, T.DOUBLE_ARROW,
   T.POLYLINE, T.TRIANGLE, T.DIAMOND, T.PENTAGON, T.HEXAGON, T.STAR,
-  T.PARALLELOGRAM, T.BLOCK_ARROW, T.TEXT, T.STICKY, T.TABLE,
+  T.PARALLELOGRAM, T.BLOCK_ARROW, T.TEXT, T.STICKY, T.TABLE, T.ANNOT,
 ]);
 
-function canTint(e) { return TINTABLE.has(e.type); }
+export function canTint(e) { return TINTABLE.has(e.type); }
 
 /**
  * Give one element the picked colour, in that element's own way.
@@ -1643,6 +1767,10 @@ export function tintElement(e, argb) {
       e.textColor = hexToArgb(hue, argbAlpha(e.textColor));
       return true;
     case T.STICKY:
+      e.color = hexToArgb(hue, argbAlpha(e.color));
+      return true;
+    case T.ANNOT:
+      // The card of an annotation, exactly like a sticky note's paper.
       e.color = hexToArgb(hue, argbAlpha(e.color));
       return true;
     case T.TABLE:

@@ -684,3 +684,46 @@ kbd {
   border-radius: var(--radius-sm); outline: none;
 }
 .wb-select:focus { border-color: var(--accent); }
+
+/* ---------------- annotation boards ----------------
+   The panel is the drawing surface of an annotation: it sits exactly over the
+   board rectangle the canvas paints under the note's title bar, so the note
+   looks the same whether the panel is there or not. */
+.wb-annot {
+  position: absolute; z-index: 6;
+  pointer-events: auto;
+  background: #fff;
+  border-radius: 2px;
+  overflow: hidden;
+  /* The canvas paints the little board's own hairline, and the panel covers
+     exactly that rectangle, so it carries the same line itself. */
+  box-shadow: inset 0 0 0 1px #1f1f1f;
+}
+.wb-annot-canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+.wb-annot-tools {
+  position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%);
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap;
+  gap: 1px;
+  width: max-content; max-width: calc(100% - 12px);
+  padding: 4px 5px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: rgba(255, 255, 255, .96);
+  box-shadow: 0 2px 10px rgba(9, 30, 66, .12);
+}
+.wb-annot-tool {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; flex: none;
+  border: 1px solid transparent; border-radius: 6px;
+  background: transparent; color: var(--ink-2); cursor: pointer;
+}
+.wb-annot-tool:hover { background: var(--surface-3); color: var(--ink); }
+.wb-annot-tool.active { background: var(--accent-soft); color: var(--accent); border-color: #cfe2f7; }
+.wb-annot-gap { width: 1px; height: 18px; flex: none; background: var(--line); margin: 0 5px; }
+.wb-annot-colors { display: flex; gap: 2px; margin: 0 3px; flex: none; }
+.wb-annot-swatch {
+  width: 14px; height: 14px; padding: 0; flex: none;
+  border: 2px solid #fff; border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--line); cursor: pointer;
+}
+.wb-annot-swatch.active { box-shadow: 0 0 0 2px var(--accent); }
+.wb-annot-width { width: 46px; margin-left: 4px; accent-color: var(--accent); }

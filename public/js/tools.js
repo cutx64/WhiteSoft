@@ -12,10 +12,11 @@ import {
 } from './geometry.js';
 import { clamp, clone } from './util.js';
 import {
-  T, makeInk, makePointsElement, makeText, makeTable, makeReaction,
+  T, makeInk, makePointsElement, makeText, makeTable, makeReaction, makeAnnot,
   hitTest, elementBounds, localBounds, elementPoints, translateElement, scaleElement, rotateElement,
   strokeScalesWithElement, textPadding,
   ellipsePointsFromRect, polygonPointsFor, curvePointsFor, IS_OBJECT,
+  ANNOT_DEFAULT, annotHeaderHeight, annotToggleRect,
 } from './elements.js';
 
 const MIN_DRAW_DIST = 0.6;
@@ -627,6 +628,20 @@ function makeSelectTool(mode) {
     _rotStart: 0,
 
     down(ed, p, ev, sp) {
+      // The open/close button of an annotation is a control, not part of the
+      // object: pressing it opens or closes the note instead of selecting it,
+      // and that works on a locked board too, since it is how a locked note is
+      // read.  It is asked first, before the selection handles: a freshly placed
+      // note is selected, and its top-right corner handle sits right next to the
+      // button, so the handle used to swallow the press.
+      const annot = ed.annotToggleAt?.(p);
+      if (annot) {
+        ed.toggleAnnotation(annot);
+        this._pressHit = null;
+        this._moved = false;
+        this._handle = null;
+        return;
+      }
       const handle = ed.handleAt(sp);
       if (ed.locked) {
         // A locked board can still be read with: clicking selects, and dragging
@@ -761,6 +776,9 @@ function makeSelectTool(mode) {
       const hit = this._pick(ed, p, {});
       if (hit && (hit.type === T.TEXT || hit.type === T.STICKY || hit.type === T.TABLE)) {
         ed.editElement?.(hit, {});
+      } else if (hit && hit.type === T.ANNOT) {
+        // A note's own text is its title, and a double click renames it.
+        ed.renameAnnotation?.(hit);
       }
     },
 
@@ -1083,6 +1101,30 @@ export function snapDelta(ed, moving, dx, dy) {
 /* ------------------------------------------------------------------ *
  * Registry
  * ------------------------------------------------------------------ */
+/**
+ * Place an annotation: a small titled card, closed, with an empty board inside
+ * it.  The click puts the title bar's left edge where the pen went, so the card
+ * grows down and to the right of the point that was clicked.
+ */
+export const annotTool = {
+  name: 'annot',
+  cursor: 'copy',
+  down(ed, p) {
+    const w = ANNOT_DEFAULT.w;
+    const h = annotHeaderHeight({ fontSize: ed.textStyle.fontSize });
+    const e = makeAnnot({
+      bounds: new Rect(p.x, p.y, w, h),
+      title: '注释',
+      fontSize: Math.max(11, ed.textStyle.fontSize / ed.camera.zoom),
+      textColor: ed.textStyle.color,
+    });
+    ed.addElement(e, { select: true, label: '添加注释' });
+    ed.setTool('select');
+  },
+  move() {},
+  up() {},
+};
+
 export const TOOLS = {
   select: selectTool,
   marquee: marqueeTool,
@@ -1093,6 +1135,7 @@ export const TOOLS = {
   shape: shapeTool,
   curvefit: curveFitTool,
   text: textTool,
+  annot: annotTool,
   table: tableTool,
   reaction: reactionTool,
   image: { name: 'image', cursor: 'copy', down() {}, move() {}, up() {} },

@@ -11,6 +11,8 @@ import {
   T, POLYGON_SHAPES, IS_OBJECT, elementPoints, localBounds, gradientById,
   fontString, wrapText, LINE_HEIGHT, ellipsePointsFromRect, stickyCornerRadius,
   elementBounds, textPadding,
+  annotHeaderRect, annotBoardRect, annotToggleRect, annotBoardDoc,
+  ANNOT_PAGE_W, ANNOT_PAGE_H, annotHeaderHeight,
 } from './elements.js';
 import { layoutRichText, drawRichLine } from './mathtext.js';
 
@@ -20,10 +22,13 @@ const HIGHLIGHTER_MIN_WIDTH = 6;
  * How far the cached raster may be blown up before the renderer stops using it.
  *
  * The cache is a bitmap of the page at a fixed resolution, so magnifying it
- * enough turns every edge into a staircase.  Twice its resolution is where that
- * becomes visible; past that the visible elements are drawn as vectors.
+ * enough turns every edge into a staircase.  A tenth of a pixel's worth of blur
+ * is invisible; half again is a visible row of blobs along every antialiased
+ * curve, so the vector path takes over as soon as the cache would have to be
+ * stretched at all.  A view magnified that much holds almost nothing, so
+ * drawing it element by element costs less than the blit would.
  */
-const DIRECT_MAGNIFY = 2;
+const DIRECT_MAGNIFY = 1.1;
 
 /** How far a stroke may paint outside its own bounds, in world units. */
 const MAX_STROKE_REACH = 32;
@@ -152,50 +157,250 @@ function smoothPath(pts, closed = false) {
   return path;
 }
 
-/** Radii of a pressure stroke, never thinner than a hairline. */
+/**
+ * Radii of a pressure stroke, never thinner than a hairline.
+ */
 function strokeRadii(pts, width, maxPr) {
   return pts.map((p) => Math.max((width / 2) * pressureScale(p.pr || 0, maxPr), 0.2));
 }
 
 /**
- * The ink of a pressure stroke, as one path.
+ * The centreline of a stroke, sampled finely, with its radius at each point.
  *
- * The stroke is the union of a quad per segment and a disc per sample.  Every
- * piece is convex and they are all wound the same way, so filling them together
- * cannot punch a hole no matter how the pressure jumps; a joint is round by
- * construction; and the disc at each end is an exact semicircle that meets the
- * last quad along its own diameter, so there is no step where the cap joins the
- * body.  Building an outline instead means finding a perpendicular at each
- * point, and near a sharp turn or a sudden change of width those perpendiculars
- * cross and the fill folds over itself.
+ * Two things matter here.  The curve has to pass *through* the recorded samples
+ * while staying smooth between them: the quadratic through their midpoints does
+ * that for the position but concentrates all of its bend on the samples, so a
+ * magnified run of a fast curve reads as a row of flat stretches with a corner
+ * between them — and, worse, the width changes right there as well.  A
+ * centripetal Catmull–Rom spline is used instead, which bends evenly along the
+ * whole run and never loops back on itself however uneven the samples are.
+ *
+ * The second thing is that the result is sampled once per fraction of a pixel,
+ * so the stroker (or the outline built below) follows the curve instead of the
+ * recorder's samples.
  */
-function pressureStrokePath(pts, width, maxPr) {
+function splineStroke(pts, radii, step) {
   const n = pts.length;
+  const r = (i) => (radii ? radii[Math.max(0, Math.min(n - 1, i))] : 0.5);
+  const out = [{ x: pts[0].x, y: pts[0].y, r: r(0) }];
+  if (n === 1) return out;
+  if (n === 2) {
+    const len = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    const steps = Math.max(1, Math.ceil(len / step));
+    for (let k = 1; k <= steps; k++) {
+      const u = k / steps;
+      out.push({
+        x: pts[0].x + (pts[1].x - pts[0].x) * u,
+        y: pts[0].y + (pts[1].y - pts[0].y) * u,
+        r: r(0) + (r(1) - r(0)) * u,
+      });
+    }
+    return out;
+  }
+  const P = (i) => pts[Math.max(0, Math.min(n - 1, i))];
+  // Centripetal knot spacing: the square root of the distance, which is what
+  // keeps the curve from overshooting at an unevenly sampled corner.
+  const knot = (a, b) => Math.sqrt(Math.hypot(b.x - a.x, b.y - a.y)) || 1e-6;
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = P(i - 1);
+    const p1 = P(i);
+    const p2 = P(i + 1);
+    const p3 = P(i + 2);
+    const t0 = 0;
+    const t1 = t0 + knot(p0, p1);
+    const t2 = t1 + knot(p1, p2);
+    const t3 = t2 + knot(p2, p3);
+    const len = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const steps = Math.max(1, Math.ceil(len / step));
+    const r1 = r(i);
+    const r2 = r(i + 1);
+    for (let k = out.length ? 1 : 0; k <= steps; k++) {
+      const u = k / steps;
+      const t = t1 + (t2 - t1) * u;
+      const a1x = ((t1 - t) / (t1 - t0)) * p0.x + ((t - t0) / (t1 - t0)) * p1.x;
+      const a1y = ((t1 - t) / (t1 - t0)) * p0.y + ((t - t0) / (t1 - t0)) * p1.y;
+      const a2x = ((t2 - t) / (t2 - t1)) * p1.x + ((t - t1) / (t2 - t1)) * p2.x;
+      const a2y = ((t2 - t) / (t2 - t1)) * p1.y + ((t - t1) / (t2 - t1)) * p2.y;
+      const a3x = ((t3 - t) / (t3 - t2)) * p2.x + ((t - t2) / (t3 - t2)) * p3.x;
+      const a3y = ((t3 - t) / (t3 - t2)) * p2.y + ((t - t2) / (t3 - t2)) * p3.y;
+      const b1x = ((t2 - t) / (t2 - t0)) * a1x + ((t - t0) / (t2 - t0)) * a2x;
+      const b1y = ((t2 - t) / (t2 - t0)) * a1y + ((t - t0) / (t2 - t0)) * a2y;
+      const b2x = ((t3 - t) / (t3 - t1)) * a2x + ((t - t1) / (t3 - t1)) * a3x;
+      const b2y = ((t3 - t) / (t3 - t1)) * a2y + ((t - t1) / (t3 - t1)) * a3y;
+      out.push({
+        x: ((t2 - t) / (t2 - t1)) * b1x + ((t - t1) / (t2 - t1)) * b2x,
+        y: ((t2 - t) / (t2 - t1)) * b1y + ((t - t1) / (t2 - t1)) * b2y,
+        r: r1 + (r2 - r1) * u,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Iron the recorder's noise out of a dense centreline.
+ *
+ * A sample arrives per pointer event, and the smaller part of what it reports
+ * is the hand: a fraction of a unit of wobble, at the pace of the events.  A
+ * spline through the samples reproduces that wobble faithfully, and magnified it
+ * is exactly the scratchy, saw-toothed edge a pen stroke should not have.  A
+ * short symmetric filter over the *dense* line removes it at any sample
+ * density — the window is measured in world units, not in samples — while the
+ * ends are pinned, so a stroke still starts and stops where the pen did.
+ *
+ * The radius is filtered with the position: a pressure reading that jumps
+ * between two samples otherwise leaves a scallop on the edge.
+ */
+function smoothDense(dense, span) {
+  const n = dense.length;
+  if (n < 5 || !(span > 0)) return dense;
+  let total = 0;
+  for (let i = 1; i < n; i++) total += Math.hypot(dense[i].x - dense[i - 1].x, dense[i].y - dense[i - 1].y);
+  const step = total / (n - 1);
+  const half = Math.round(span / Math.max(step, 1e-6) / 2);
+  if (half < 1) return dense;
+  const out = dense.slice();
+  for (let i = half; i < n - half; i++) {
+    let sx = 0; let sy = 0; let sr = 0; let sw = 0;
+    for (let j = -half; j <= half; j++) {
+      const w = 1 - Math.abs(j) / (half + 1);
+      const q = dense[i + j];
+      sx += q.x * w; sy += q.y * w; sr += q.r * w; sw += w;
+    }
+    out[i] = { x: sx / sw, y: sy / sw, r: sr / sw };
+  }
+  return out;
+}
+
+/**
+ * Add the half-circle that closes one end of a stroke outline.
+ *
+ * The angles say where the two sides meet the cap, and the `tip` says which of
+ * the two possible halves of the circle is the one facing outwards: the angles
+ * alone cannot, because they wrap at ±π.
+ */
+function capArc(ctx, cx, cy, r, from, to, tipX, tipY) {
+  // Canvas angles run clockwise on screen, so the half that *increases* from
+  // `from` is the one that goes clockwise, not the other way round.
+  const candidates = [
+    [from - Math.PI / 2, true],
+    [from + Math.PI / 2, false],
+  ];
+  let best = candidates[0];
+  let bestD = Infinity;
+  for (const [mid, ccw] of candidates) {
+    const x = cx + Math.cos(mid) * r;
+    const y = cy + Math.sin(mid) * r;
+    const d = (x - tipX) ** 2 + (y - tipY) ** 2;
+    if (d < bestD) { bestD = d; best = [mid, ccw]; }
+  }
+  ctx.arc(cx, cy, r, from, to, best[1]);
+}
+
+/**
+ * Where the outline of a stroke runs when its width changes along it.
+ *
+ * The stroke is one closed shape: down one side, round the tip, back up the
+ * other, round the start.  It has to be *one* shape — drawing it as a run of
+ * overlapping quads leaves a hairline of uncovered pixels wherever two of
+ * their antialiased edges meet, and at a magnification those hairlines cover
+ * the stroke in stripes.
+ *
+ * The line is cut into runs wherever the pen reverses on itself, because there
+ * the two sides of the outline swap over and a single polygon would fold.  Each
+ * run is closed with a semicircular cap, which is also what gives the stroke its
+ * rounded ends.
+ */
+function pressureStrokePath(pts, width, maxPr, step) {
   const radii = strokeRadii(pts, width, maxPr);
+  const span = clamp(width * 0.7, 1.1, 8);
+  const dense = smoothDense(splineStroke(pts, radii, step), span);
   const p = new Path2D();
-  for (let i = 0; i + 1 < n; i++) {
-    const a = pts[i];
-    const b = pts[i + 1];
+  if (!dense.length) return p;
+  if (dense.length === 1) {
+    p.moveTo(dense[0].x + dense[0].r, dense[0].y);
+    p.arc(dense[0].x, dense[0].y, dense[0].r, 0, Math.PI * 2);
+    return p;
+  }
+
+  // Tangent at every point, from the neighbours rather than from the segment,
+  // so the two sides stay parallel through a joint.
+  const tan = dense.map((_, i) => {
+    const a = dense[Math.max(0, i - 1)];
+    const b = dense[Math.min(dense.length - 1, i + 1)];
     const dx = b.x - a.x;
     const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy);
-    if (len < 1e-9) continue;
-    const nx = -dy / len;
-    const ny = dx / len;
-    const ra = radii[i];
-    const rb = radii[i + 1];
-    // Wound the same way as the discs below: with the opposite winding the
-    // overlap would cancel and leave a seam through the middle of the stroke.
-    p.moveTo(a.x - nx * ra, a.y - ny * ra);
-    p.lineTo(b.x - nx * rb, b.y - ny * rb);
-    p.lineTo(b.x + nx * rb, b.y + ny * rb);
-    p.lineTo(a.x + nx * ra, a.y + ny * ra);
+    const len = Math.hypot(dx, dy) || 1;
+    return { x: dx / len, y: dy / len };
+  });
+
+  // A run ends where the direction reverses: the two sides of the outline swap
+  // over there, and a polygon that kept going would turn itself inside out.
+  const runs = [];
+  let start = 0;
+  for (let i = 1; i < dense.length; i++) {
+    const dot = tan[i - 1].x * tan[i].x + tan[i - 1].y * tan[i].y;
+    if (dot < -0.3) { runs.push([start, i - 1]); start = i; }
+  }
+  runs.push([start, dense.length - 1]);
+
+  for (const [from, to] of runs) {
+    if (to <= from) continue;
+    const left = [];
+    const right = [];
+    for (let i = from; i <= to; i++) {
+      const t = tan[i];
+      const r = dense[i].r;
+      // A turn so tight that the inside of the outline would cross over itself
+      // is clamped: the inside edge is allowed to reach the centre and no
+      // further, which keeps the polygon simple.
+      const prev = i > from ? tan[i - 1] : t;
+      const next = i < to ? tan[i + 1] : t;
+      const bend = Math.max(0.05, (prev.x * t.x + prev.y * t.y + next.x * t.x + next.y * t.y) / 2);
+      const k = Math.min(1, 0.5 / Math.max(0.05, 1 - bend) * 0.5 + 0.5);
+      const rr = r * Math.max(0.55, Math.min(1, k));
+      left.push({ x: dense[i].x - t.y * rr, y: dense[i].y + t.x * rr });
+      right.push({ x: dense[i].x + t.y * rr, y: dense[i].y - t.x * rr });
+    }
+    const a0 = Math.atan2(left[0].y - dense[from].y, left[0].x - dense[from].x);
+    const b0 = Math.atan2(right[0].y - dense[from].y, right[0].x - dense[from].x);
+    const a1 = Math.atan2(left[left.length - 1].y - dense[to].y, left[left.length - 1].x - dense[to].x);
+    const b1 = Math.atan2(right[right.length - 1].y - dense[to].y, right[right.length - 1].x - dense[to].x);
+    const tEnd = tan[to];
+    const tStart = tan[from];
+    // The radius the cap is drawn with is the one the sides actually ended at,
+    // which a tight bend may have pulled in; using the nominal one would leave
+    // the arc starting away from the outline and cut a bite out of the tip.
+    const rEnd = Math.hypot(left[left.length - 1].x - dense[to].x, left[left.length - 1].y - dense[to].y);
+    const rStart = Math.hypot(left[0].x - dense[from].x, left[0].y - dense[from].y);
+    p.moveTo(left[0].x, left[0].y);
+    for (let i = 1; i < left.length; i++) p.lineTo(left[i].x, left[i].y);
+    // Round tip: from the left side, across the end of the stroke, to the right
+    // side.  Which way round the circle is decided by asking which half of it
+    // actually contains the tip — the angles alone cannot say, they wrap.
+    capArc(p, dense[to].x, dense[to].y, rEnd, a1, b1,
+      dense[to].x + tEnd.x * rEnd, dense[to].y + tEnd.y * rEnd);
+    for (let i = right.length - 1; i >= 0; i--) p.lineTo(right[i].x, right[i].y);
+    capArc(p, dense[from].x, dense[from].y, rStart, b0, a0,
+      dense[from].x - tStart.x * rStart, dense[from].y - tStart.y * rStart);
     p.closePath();
   }
-  for (let i = 0; i < n; i++) {
-    p.moveTo(pts[i].x + radii[i], pts[i].y);
-    p.arc(pts[i].x, pts[i].y, radii[i], 0, Math.PI * 2);
-  }
+  return p;
+}
+
+/**
+ * The same centreline as an ordinary path, for a stroke of one width.
+ *
+ * A band is stroked rather than filled: the offset curve of a dense polyline
+ * with round joins is smooth at any magnification, and the caps are exact
+ * semicircles instead of discs overlapping the body.
+ */
+function bandStrokePath(pts, step, width = 3) {
+  const dense = smoothDense(splineStroke(pts, null, step), clamp(width * 0.7, 1.1, 8));
+  const p = new Path2D();
+  if (!dense.length) return p;
+  p.moveTo(dense[0].x, dense[0].y);
+  for (let i = 1; i < dense.length; i++) p.lineTo(dense[i].x, dense[i].y);
   return p;
 }
 
@@ -227,18 +432,25 @@ function strokeInk(ctx, pts, width, color, env, e) {
   }
 
   // A band is a stroke; a varying stroke is a shape.  The signature says which
-  // one built the cached geometry.
+  // one built the cached geometry, and for the shape it carries the raster
+  // scale as well: the outline is sampled once per device pixel, so a deeper
+  // zoom wants a finer one.
+  const scale = Math.max(0.05, env?.scale || 1);
+  const bucket = Math.round(Math.log2(scale) * 2);
   const band = maxPr < 0.05 || maxPr - minPr <= maxPr * 0.02;
-  const sig = pathSignature(e, pts) + (band ? '|band' : '|press');
+  const sig = pathSignature(e, pts) + (band ? '|band' : '|press') + bucket;
 
+  // One device pixel of world, and never so fine that a long stroke turns into
+  // tens of thousands of segments.
+  const step = Math.max(0.08, Math.min(1.5, 1 / scale));
   if (band) {
     ctx.lineWidth = width;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-    ctx.stroke(cachedPath(e, env, sig, 'body', () => smoothPath(pts, false)));
+    ctx.stroke(cachedPath(e, env, sig, 'body', () => bandStrokePath(pts, step, width)));
     return;
   }
-  ctx.fill(cachedPath(e, env, sig, 'body', () => pressureStrokePath(pts, width, maxPr)));
+  ctx.fill(cachedPath(e, env, sig, 'body', () => pressureStrokePath(pts, width, maxPr, step)));
 }
 
 function strokeHighlighter(ctx, pts, width, color, e, env) {
@@ -469,6 +681,112 @@ function drawSticky(ctx, e, env) {
   }
 }
 
+/**
+ * An annotation: a title bar with an open/close button, and the little board it
+ * carries underneath while it is open.
+ *
+ * The board is drawn here as well as in the panel that lets you draw on it, so
+ * it reaches thumbnails and exported pictures, and so the board never shows a
+ * hole where the panel happens to be.  The panel sits exactly on this rectangle
+ * while the note is open, which is why both use the same fit: the page is
+ * ANNOT_PAGE_W wide and the rectangle is drawn at that ratio.
+ */
+function drawAnnotation(ctx, e, env) {
+  const header = annotHeaderRect(e);
+  const full = localBounds(e);
+  const r = Math.min(header.h * 0.28, 10);
+  const fill = argbToRgba(e.color || '#FFFFFFFF');
+  // One device pixel, whatever the zoom: the note is framed like a panel, and a
+  // frame that thickens with the zoom would read as a border, not a hairline.
+  const hair = 1 / (env?.zoom || 1);
+  const INK = '#1F1F1F';
+
+  // The frame of the note: the card itself, outlined in black.  When it is open
+  // the little board is inset from this frame, so the note's own colour shows as
+  // a thin band between the frame and the board — that band is what tells the
+  // board inside the note apart from the board the note sits on.
+  drawCard(ctx, full, r, fill);
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = hair;
+  roundRectPath(ctx, full.x, full.y, full.w, full.h, r);
+  ctx.stroke();
+
+  // The title bar and the board are the same paper, separated by a hairline.
+  if (e.expanded) {
+    ctx.beginPath();
+    ctx.moveTo(full.x, full.y + header.h);
+    ctx.lineTo(full.right, full.y + header.h);
+    ctx.stroke();
+  }
+
+  // The title.  It is set like a line of text, `$…$` and all, so a note can be
+  // titled `$f'(x)$ 的符号` and the formula is typeset by MathJax rather than
+  // shown as source.
+  const pad = Math.min(10, header.h * 0.3);
+  const size = Math.max(9, Number(e.fontSize) || 15);
+  const toggle = annotToggleRect(e);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(header.x, header.y, Math.max(0, toggle.left - header.x - pad), header.h);
+  ctx.clip();
+  ctx.fillStyle = argbToRgba(e.textColor || '#FF1F1F1F');
+  const titleText = String(e.title || '注释');
+  const titleLines = layoutRichText(ctx, titleText, size, Math.max(40, header.w - pad * 2 - toggle.w * 2), e, textScale(env));
+  const first = titleLines[0];
+  if (first) {
+    const top = header.cy - first.height / 2;
+    drawRichLine(ctx, first, header.x + pad, top + first.rise, size, e);
+  }
+  ctx.restore();
+
+  // The button: a rounded square with a chevron that points down when the note
+  // is closed and up when it is open.
+  ctx.fillStyle = 'rgba(15,42,74,0.06)';
+  roundRectPath(ctx, toggle.x, toggle.y, toggle.w, toggle.h, Math.min(6, toggle.w * 0.3));
+  ctx.fill();
+  ctx.strokeStyle = argbToRgba(e.textColor || '#FF1F1F1F');
+  ctx.lineWidth = Math.max(1.2, toggle.w * 0.08);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  const cx = toggle.cx;
+  const cy = toggle.cy;
+  const arm = toggle.w * 0.22;
+  ctx.beginPath();
+  if (e.expanded) {
+    ctx.moveTo(cx - arm, cy + arm * 0.6);
+    ctx.lineTo(cx, cy - arm * 0.6);
+    ctx.lineTo(cx + arm, cy + arm * 0.6);
+  } else {
+    ctx.moveTo(cx - arm, cy - arm * 0.6);
+    ctx.lineTo(cx, cy + arm * 0.6);
+    ctx.lineTo(cx + arm, cy - arm * 0.6);
+  }
+  ctx.stroke();
+
+  // The board, inset, with its own hairline.
+  const board = annotBoardRect(e);
+  if (!board) return;
+  ctx.save();
+  ctx.beginPath();
+  roundRectPath(ctx, board.x, board.y, board.w, board.h, Math.min(r, 6));
+  ctx.clip();
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(board.x, board.y, board.w, board.h);
+  const k = board.w / ANNOT_PAGE_W;
+  ctx.translate(board.x, board.y);
+  ctx.scale(k, k);
+  // The inner elements are drawn with the same code as the board they sit in;
+  // the scale is folded into `env.scale` so maths and images keep their sharpness.
+  const inner = { ...env, scale: (env?.scale || 1) * k, editing: null };
+  for (const el of (annotBoardDoc(e).pages[0]?.elements || [])) drawElement(ctx, el, inner);
+  ctx.restore();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = hair;
+  roundRectPath(ctx, board.x, board.y, board.w, board.h, Math.min(r, 6));
+  ctx.stroke();
+  void fill;
+}
+
 function drawTextObject(ctx, e, env) {
   const b = Rect.parse(e.bounds);
   // A text box may carry a background, in which case it looks like a note
@@ -655,6 +973,7 @@ export function drawElement(ctx, e, env) {
       }
       drawTable(ctx, e, env);
       break;
+    case T.ANNOT: drawAnnotation(ctx, e, env); break;
     default:
       drawShape(ctx, e, env);
   }
@@ -842,7 +1161,10 @@ export class SceneRenderer {
       if (vx1 > vx0 && vy1 > vy0) {
         const cs = this.cacheScaleUsed;
         ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'low';
+        // The cache is drawn at or below 1:1, so a good filter only makes the
+        // edges cleaner; there is one drawImage per frame and it is not the
+        // expensive part of a frame.
+        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(
           this.cache,
           (vx0 - cr.x) * cs, (vy0 - cr.y) * cs, (vx1 - vx0) * cs, (vy1 - vy0) * cs,
@@ -867,9 +1189,15 @@ export class SceneRenderer {
   /**
    * Cache scale: snapped to a power of two so that a continuous zoom only
    * rebuilds when it crosses an octave, instead of on every wheel tick.
+   *
+   * The snap goes *up*, never down: a cache built below the display scale has
+   * to be magnified, and a magnified antialiased edge is a row of blobs, which
+   * is exactly the "jagged" look a magnified curve should not have.  Rounded up
+   * the cache is always composited at or below 1:1, where the filter only ever
+   * softens, and the memory is capped separately.
    */
   static snapScale(k) {
-    const snapped = Math.pow(2, Math.round(Math.log2(Math.max(k, 1e-4))));
+    const snapped = Math.pow(2, Math.ceil(Math.log2(Math.max(k, 1e-4))));
     return clamp(snapped, 0.25, 4);
   }
 

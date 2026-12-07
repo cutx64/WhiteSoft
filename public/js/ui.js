@@ -1,4 +1,4 @@
-/**
+﻿/**
  * User interface.
  *
  * Layout follows Microsoft Whiteboard for Windows: a slim title bar, an
@@ -10,12 +10,13 @@
 import { el, $, $$, argbToHex, hexToArgb, argbAlpha, formatBytes, clamp, argbToRgba } from './util.js';
 import { SceneRenderer, renderOptions } from './render.js';
 import { SelectionBar } from './selectionbar.js';
-import { T, PALETTE, GRADIENTS, REACTIONS } from './elements.js';
+import { T, PALETTE, GRADIENTS, REACTIONS, TEXT_FONTS } from './elements.js';
+import { MATH_FONTS, DEFAULT_MATH_FONT } from './mathtext.js';
 import { colorPicker, parseColor } from './colorpicker.js';
 import { drawSplitPreview } from './imagesplit.js';
 import { AUTO_SAVE_CHOICES, AUTO_SAVE_MAX_MINUTES, autoSaveLabel } from './prefs.js';
 
-const ICONS = {
+export const ICONS = {
   menu: '<path d="M3 6h18M3 12h18M3 18h18"/>',
   undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
   redo: '<path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/>',
@@ -156,6 +157,7 @@ export class UI {
       ['ruler', 'ruler', '直尺 · R / Alt+R — 沿尺边画直线'],
       ['shape', 'shape', '形状 · S'],
       ['text', 'text', '文本框 · T'],
+      ['annot', 'sticky', '注释 · 一块可以展开的小白板'],
       ['reaction', 'reaction', '反应 · Alt+E'],
     ];
     const toolEls = defs.map(([id, icon, title], i) => {
@@ -1393,8 +1395,124 @@ export class UI {
   }
 
   /** The same panel, opened from the selection's action bar. */
-  openStickyStyleFlyout(anchor) {
-    this.openFlyout(anchor, this.#stickyStyleBody(), { title: '便签样式' });
+  openStickyStyleFlyout(anchor, editor = this.editor) {
+    this.openFlyout(anchor, this.#stickyStyleBody(editor), { title: '便签样式' });
+  }
+
+  /** An annotation's own appearance panel, opened from the action bar. */
+  openAnnotStyleFlyout(anchor, editor = this.editor) {
+    this.openFlyout(anchor, this.#annotStyleBody(editor), { title: '注释样式' });
+  }
+
+  /**
+   * What an annotation looks like: its title, the title's type and colour, and
+   * the card behind it.
+   *
+   * A note is not a sticky note with a different name — its title has its own
+   * typeface, size, colour and formula font — so it gets its own panel rather
+   * than sharing one with the notes that only carry a body of text.  Like every
+   * other style panel, each control writes the selected notes and doubles as the
+   * default for the next one.
+   */
+  #annotStyleBody(editor = this.editor) {
+    const ed = editor;
+    const targets = () => [...ed.selection].filter((e) => e.type === T.ANNOT);
+    const sample = targets()[0];
+    let pending = null;
+    const apply = (fn, label = '注释样式') => {
+      const list = targets();
+      if (!list.length || ed.blockedByLock()) return;
+      const before = ed.snapshot();
+      for (const e of list) fn(e);
+      ed.commitSnapshot(before, label);
+    };
+    const applyLive = (fn) => {
+      const list = targets();
+      if (!list.length || ed.blockedByLock()) return;
+      if (!pending || pending.elements !== ed.page.elements) {
+        pending = { snap: ed.snapshot(), elements: ed.page.elements };
+      }
+      for (const e of list) fn(e);
+      ed.invalidate();
+    };
+    const commitPending = () => {
+      if (!pending) return;
+      const { snap, elements } = pending;
+      pending = null;
+      if (elements !== ed.page.elements) return;
+      ed.commitSnapshot(snap, '注释样式');
+    };
+
+    const curColor = sample ? sample.color : ed.noteStyle.color;
+    const curAlpha = Math.round((argbAlpha(curColor) / 255) * 100);
+    const curSize = Math.round(sample ? sample.fontSize : 15);
+    const curFamily = (sample && sample.fontFamily) || 'sans';
+    const curMath = (sample && sample.mathFont) || DEFAULT_MATH_FONT;
+
+    const select = (items, value, onChange) => {
+      const s = el('select', { class: 'wb-select' });
+      for (const it of items) s.append(el('option', { value: it.value, text: it.label }));
+      s.value = value;
+      s.addEventListener('change', () => onChange(s.value));
+      return s;
+    };
+    const row = (label, control) => el('label', { class: 'wb-fieldrow' },
+      el('span', { class: 'wb-fieldname', text: label }), control);
+
+    // The title is edited here as well as through its dialog: the panel is
+    // where the user already is when they are changing how the note looks.
+    const title = el('input', {
+      class: 'wb-input',
+      value: sample ? sample.title || '' : '',
+      placeholder: '标题',
+      oninput: (ev) => applyLive((e) => { e.title = ev.target.value; }),
+      onchange: () => commitPending(),
+    });
+
+    const paint = (color, alpha) => {
+      ed.noteStyle.color = hexToArgb(argbToHex(color), alpha == null ? argbAlpha(ed.noteStyle.color) : alpha);
+      applyLive((e) => {
+        e.color = hexToArgb(argbToHex(color), alpha == null ? argbAlpha(e.color) : alpha);
+      });
+    };
+
+    return el('div', { class: 'wb-flyout-body' },
+      row('标题', title),
+      row('字体', select(TEXT_FONTS.map((f) => ({ value: f.id, label: f.label })), curFamily,
+        (v) => apply((e) => { e.fontFamily = v; }, '注释标题字体'))),
+      row('公式', select(MATH_FONTS.map((m) => ({ value: m.id, label: m.label })), curMath,
+        (v) => apply((e) => { e.mathFont = v; }, '注释公式字体'))),
+      this.slider('字号', curSize, 9, 48, 1, (v) => {
+        applyLive((e) => { e.fontSize = v; });
+      }, (v) => String(Math.round(v)), commitPending),
+      this.colorField({
+        label: '文字颜色',
+        palette: PALETTE.text,
+        current: (sample && sample.textColor) || '#FF1F1F1F',
+        cols: 5,
+        allowAlpha: false,
+        onPick: (c) => { apply((e) => { e.textColor = c; }, '注释文字颜色'); },
+        onLive: (c) => { applyLive((e) => { e.textColor = c; }); },
+      }),
+      this.colorField({
+        label: '注释颜色',
+        palette: PALETTE.note,
+        current: curColor,
+        cols: 6,
+        allowAlpha: true,
+        onPick: (color) => { paint(color, null); commitPending(); },
+        onLive: (color) => paint(color, null),
+        onCommit: (color) => { paint(color, parseColor(color).a); commitPending(); },
+      }),
+      this.slider('透明度', curAlpha, 10, 100, 5, (v) => {
+        const alpha = Math.round((v / 100) * 255);
+        ed.noteStyle.color = hexToArgb(argbToHex(ed.noteStyle.color), alpha);
+        applyLive((e) => { e.color = hexToArgb(argbToHex(e.color), alpha); });
+      }, (v) => `${Math.round(v)}%`, commitPending),
+      el('p', { class: 'wb-hint', text: sample
+        ? `修改所选 ${targets().length} 个注释；标题里的 $…$ 由 MathJax 渲染。`
+        : '在画布上单击放置注释，双击标题可以改文字。' }),
+    );
   }
 
   /**
@@ -1404,12 +1522,15 @@ export class UI {
    * become the defaults for the next note *and* are applied to the sticky
    * notes that are selected right now.
    */
-  #stickyStyleBody() {
-    const ed = this.editor;
+  #stickyStyleBody(editor = this.editor) {
+    const ed = editor;
     // The targets are resolved on every change rather than captured here:
     // undo replaces the element objects wholesale and re-points the selection,
     // so a list taken when the panel opened would go stale.
-    const targets = () => [...ed.selection].filter((e) => e.type === T.STICKY);
+    // An annotation's card takes the same colour, opacity and rounding as a
+    // sticky note: they are the same kind of paper, and one set of controls
+    // means one place to look.
+    const targets = () => [...ed.selection].filter((e) => e.type === T.STICKY || e.type === T.ANNOT);
     const sample = targets()[0];
     const curColor = sample ? sample.color : ed.noteStyle.color;
     const curAlpha = Math.round((argbAlpha(curColor) / 255) * 100);

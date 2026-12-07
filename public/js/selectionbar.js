@@ -9,6 +9,7 @@
 import { el, $, $$, argbToHex, argbToRgba, clamp } from './util.js';
 import { T, PALETTE, IS_OBJECT, TEXT_FONTS } from './elements.js';
 import { MATH_FONTS, DEFAULT_MATH_FONT } from './mathtext.js';
+import { canTint } from './editor.js';
 import { colorPicker } from './colorpicker.js';
 import { splitImage, splitFractionAt, clampSplitFraction } from './imagesplit.js';
 
@@ -36,13 +37,21 @@ const svg = (d, size = 16) =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 
 export class SelectionBar {
-  constructor(ui) {
+  /**
+   * @param {import('./ui.js').UI} ui
+   * @param {import('./editor.js').Editor} [editor] the editor it acts on; a
+   *   note's own board gets a bar of its own, bound to its own editor
+   */
+  constructor(ui, editor = ui.editor) {
     this.ui = ui;
-    this.editor = ui.editor;
+    this.editor = editor;
     this.node = null;
     this.popover = null;
     this.hidden = false;
   }
+
+  /** True for the bar of the board the window is showing. */
+  get isMain() { return this.editor === this.ui.editor; }
 
   get visible() { return !!this.node && !this.node.classList.contains('hidden'); }
 
@@ -70,7 +79,10 @@ export class SelectionBar {
     const sel = [...this.editor.selection];
     const single = sel.length === 1 ? sel[0].type : 0;
     const sticky = sel.filter((e) => e.type === T.STICKY).length;
-    return `${sel.length}|${single}|${sticky}`;
+    const annot = sel.filter((e) => e.type === T.ANNOT).length;
+    // The counts of the types that decide which buttons exist belong in the
+    // key: one sticky note and one annotation are not the same bar.
+    return `${sel.length}|${single}|${sticky}|${annot}`;
   }
 
   build() {
@@ -79,6 +91,7 @@ export class SelectionBar {
     const only = sel.length === 1 ? sel[0] : null;
     const editable = only && (only.type === T.TEXT || only.type === T.STICKY) ? only : null;
     const stickies = sel.filter((e) => e.type === T.STICKY);
+    const annots = sel.filter((e) => e.type === T.ANNOT);
 
     // Rebuilding detaches the buttons a popover/flyout may be anchored to.
     if (this.node && this.ui.flyoutAnchor && this.node.contains(this.ui.flyoutAnchor)) this.ui.closeFlyout();
@@ -97,6 +110,8 @@ export class SelectionBar {
       // double click that would otherwise be needed.
       editable ? b('edit', only.type === T.STICKY ? '编辑便签文字' : '编辑文字',
         () => ed.editElement(only, { selectAll: false })) : null,
+      only && only.type === T.ANNOT ? b('edit', '改注释标题 · 双击标题也可以',
+        () => this.ui.app.renameAnnotation(only)) : null,
       // Right beside the edit button: the typeface and the size of the box that
       // is about to be edited, for the text and the formulas in it separately.
       only && only.type === T.TEXT ? b('font', '改变字体大小 · 字体与字号',
@@ -108,22 +123,33 @@ export class SelectionBar {
         ? b('split', '切割图片 · 水平或竖直切成两半', (btn) => this.openSplitImage(btn))
         : null,
       stickies.length ? b('style', `便签样式 · 圆角 / 颜色 / 透明度 — 已选 ${stickies.length} 张`,
-        (btn) => this.ui.openStickyStyleFlyout(btn)) : null,
-      el('div', { class: 'wb-selbar-sep' }),
-      b('prev', '复制到上一页', () => this.copyTo(-1)),
-      b('next', '复制到下一页', () => this.copyTo(1)),
-      b('page', '复制到指定页…', () => this.openPagePrompt()),
+        (btn) => this.ui.openStickyStyleFlyout(btn, ed)) : null,
+      !stickies.length && annots.length ? b('style', '注释样式 · 标题 / 字体 / 颜色 / 透明度',
+        (btn) => this.ui.openAnnotStyleFlyout(btn, ed)) : null,
+      // Copying onto another page is a board command: a note's board has one
+      // page, and offering it there would only be a button that does nothing.
+      this.isMain ? el('div', { class: 'wb-selbar-sep' }) : null,
+      this.isMain ? b('prev', '复制到上一页', () => this.copyTo(-1)) : null,
+      this.isMain ? b('next', '复制到下一页', () => this.copyTo(1)) : null,
+      this.isMain ? b('page', '复制到指定页…', () => this.openPagePrompt()) : null,
       el('div', { class: 'wb-selbar-sep' }),
       b('copy', '复制 · Ctrl+C', () => { ed.copySelection(false); this.ui.toast('已复制'); }),
       b('duplicate', '再制 · Ctrl+D', () => ed.duplicateSelection()),
-      b('trash', '删除 · Delete', () => this.ui.app.deleteSelection(), 'danger'),
+      b('trash', '删除 · Delete', () => {
+        // The window's own delete knows about pages and inline editors; the bar
+        // of a note's board deletes from that board and nothing else.
+        if (this.isMain) { this.ui.app.deleteSelection(); return; }
+        if (ed.inline?.isEditing) ed.inline.commit(true);
+        ed.deleteSelection();
+        this.ui.app?.markModified?.();
+      }, 'danger'),
       el('div', { class: 'wb-selbar-sep' }),
       b('front', '置于顶层', () => ed.reorderSelection('front')),
       b('back', '置于底层', () => ed.reorderSelection('back')),
       b('bottom', '移到图层最底层', () => { ed.reorderSelection('back'); this.ui.toast('已移到最底层', 'ok', 1400); }),
-      b('close', '隐藏操作栏 · 工具栏「操作栏」按钮可恢复', () => {
+      b('close', this.isMain ? '隐藏操作栏 · 工具栏「操作栏」按钮可恢复' : '隐藏这块的操作栏', () => {
         this.hidden = true;
-        this.ui.showSelectionBar(true);
+        if (this.isMain) this.ui.showSelectionBar(true);
         this.remove();
       }),
     );
@@ -208,6 +234,7 @@ export class SelectionBar {
   paletteForSelection() {
     const sel = [...this.editor.selection];
     if (sel.length && sel.every((e) => e.type === T.STICKY)) return { colors: PALETTE.note, cols: 6, label: '便签颜色' };
+    if (sel.length && sel.every((e) => e.type === T.ANNOT)) return { colors: PALETTE.note, cols: 6, label: '注释颜色' };
     if (sel.length && sel.every((e) => e.type === T.TEXT)) return { colors: PALETTE.text, cols: 5, label: '文字颜色' };
     if (sel.length && sel.every((e) => e.type === T.HIGHLIGHTER)) return { colors: PALETTE.highlighter, cols: 5, label: '荧光笔颜色' };
     return { colors: PALETTE.pen, cols: 5, label: '颜色' };
@@ -219,6 +246,7 @@ export class SelectionBar {
     const e = sel[0];
     if (e.type === T.TEXT) return e.textColor;
     if (e.type === T.STICKY) return e.color;
+    if (e.type === T.ANNOT) return e.color;
     return e.stroke || null;
   }
 
@@ -326,7 +354,10 @@ export class SelectionBar {
       if (n) this.ui.toast(`已修改 ${n} 个对象的颜色${this.#untouchedNote(n)}`, 'ok', 1400);
     };
     const sel = [...ed.selection];
-    const noColor = sel.length > 0 && sel.every((e) => IS_OBJECT.has(e.type) && e.type !== T.TEXT && e.type !== T.STICKY && e.type !== T.TABLE);
+    // The custom picker is offered whenever the selection has a colour of its
+    // own to take.  Asking canTint keeps this in step with the palette itself:
+    // a type added to the palette but missed here used to lose the picker.
+    const noColor = sel.length > 0 && !sel.some(canTint);
     const pop = el('div', { class: 'wb-selpopover' },
       el('div', { class: 'wb-flyout-label', text: label }),
       grid,

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Application entry point: wires the editor, the UI and all document-level
  * commands: open, save, import PDF, insert image and export.
  */
@@ -18,6 +18,7 @@ import {
 } from './document.js';
 import { T } from './elements.js';
 import { beautifySelection, fitSelectionToCurves } from './tools.js';
+import { AnnotLayer } from './annot.js';
 import {
   getPref, setPref, autoSaveLabel, recentFiles, rememberFile, clearRecentFiles, relativeTime,
 } from './prefs.js';
@@ -37,6 +38,11 @@ class App {
     this.editor = new Editor(canvas, overlay);
     this.editor.inline = new InlineEditor(this.editor);
     this.ui = new UI(this, { canvas, overlay, canvasWrap });
+    // The boards inside annotations live in their own editors, laid over the
+    // canvas; they follow every painted frame so they stay glued to their note.
+    this.annotLayer = new AnnotLayer(this);
+    this.editor.onAfterRender = () => this.annotLayer.sync();
+    this.editor.onRenameAnnotation = (e) => this.renameAnnotation(e);
     this.modified = false;
     this.saving = false;
     /** True while the window close is being sorted out, so it is asked once. */
@@ -262,6 +268,92 @@ class App {
     document.addEventListener('paste', (e) => this.onPaste(e));
   }
 
+  /**
+   * The editing keys, applied to one note's board.
+   *
+   * Only the keys that mean something *inside* an editor are handled here; the
+   * ones that belong to the window — saving, tabs, full screen — are left to
+   * fall through, so Ctrl+S still saves while the caret is in a note.  Returns
+   * true when the key was used.
+   */
+  #handlePanelKey(e, panel) {
+    const ed = panel.ed;
+    const mod = e.ctrlKey || e.metaKey;
+    const tool = (id) => { ed.setTool(id); };
+
+    if (mod) {
+      switch (e.key.toLowerCase()) {
+        case 'z': e.preventDefault(); e.shiftKey ? ed.history.redo() : ed.history.undo(); ed.invalidate(); ed.requestRender(); return true;
+        case 'y': e.preventDefault(); ed.history.redo(); ed.invalidate(); ed.requestRender(); return true;
+        case 'a': e.preventDefault(); ed.selectAll(); return true;
+        case 'c': e.preventDefault(); ed.copySelection(false); return true;
+        case 'x': e.preventDefault(); ed.copySelection(true); return true;
+        case 'v': return false; // the paste event resolves the target itself
+        case 'd': e.preventDefault(); ed.duplicateSelection(); return true;
+        case '=': case '+': e.preventDefault(); this.annotLayer.zoomBy(panel, 1.25); return true;
+        case '-': e.preventDefault(); this.annotLayer.zoomBy(panel, 1 / 1.25); return true;
+        default: return false;
+      }
+    }
+
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (ed.selection.size) { e.preventDefault(); ed.deleteSelection(); this.markModified(); }
+      return true;
+    }
+    if (e.key === 'Escape') {
+      if (ed.inline?.isEditing) { ed.inline.commit(true); return true; }
+      if (ed.selection.size) { ed.clearSelection(); return true; }
+      ed.currentTool?.cancel?.(ed);
+      ed.requestRender();
+      return true;
+    }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+      const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+      if (ed.selection.size) ed.nudgeSelection(dx, dy);
+      else ed.panBy(dx * 20, dy * 20);
+      return true;
+    }
+    if (e.key === 'Enter' || e.key === ' ') {
+      if (ed.selection.size === 1) {
+        const only = [...ed.selection][0];
+        if (only.type === T.TEXT || only.type === T.STICKY || only.type === T.TABLE) {
+          e.preventDefault();
+          ed.editElement(only, {});
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // Alt+1/2/3 pick a pen here as well.
+    if (e.altKey && ['1', '2', '3'].includes(e.key)) {
+      e.preventDefault();
+      ed.selectPen(Number(e.key) - 1);
+      return true;
+    }
+
+    if (!e.shiftKey && /^[0-9]$/.test(e.key)) {
+      const order = this.annotLayer.toolOrder;
+      const idx = e.key === '0' ? order.length - 1 : Number(e.key) - 1;
+      const id = order[idx];
+      if (id) { e.preventDefault(); tool(id); return true; }
+      return false;
+    }
+
+    if (/^[a-zA-Z]$/.test(e.key) && e.key === e.key.toLowerCase()) {
+      const map = {
+        v: 'select', p: 'pen', h: 'highlighter', e: 'eraser',
+        s: 'shape', t: 'text', b: 'table',
+      };
+      const id = map[e.key];
+      if (id) { e.preventDefault(); tool(id); return true; }
+    }
+    return false;
+  }
+
   onKeyDown(e) {
     const ed = this.editor;
     const tag = (e.target.tagName || '').toLowerCase();
@@ -285,6 +377,15 @@ class App {
       }
     }
     if (typing && !(mod && ['s', 'o'].includes(e.key.toLowerCase()))) return;
+
+    // While the user is typing into a note's little board — and that note is
+    // still the selected object on the board behind — the editing keys are the
+    // note's: tools, zoom, delete, escape, undo, and so on.  They act on the
+    // note's board and leave the note selected, which is what makes it possible
+    // to draw in it without losing it.  Every other key, and every key for a
+    // board that is not selected, falls through to the board below.
+    const panel = this.annotLayer?.keyTarget?.();
+    if (panel && this.#handlePanelKey(e, panel)) return;
 
     if (mod) {
       switch (e.key.toLowerCase()) {
@@ -1643,6 +1744,44 @@ class App {
     } catch (err) {
       this.ui.toast('无法进入全屏：' + err.message, 'warn');
     }
+  }
+
+  /**
+   * Change the title of an annotation.
+   *
+   * A note is a labelled thing: the default 注释 is only a placeholder, and the
+   * title is what tells one note from another.  The text, its colour, its size
+   * and its typeface all live on the element, so the dialog only has to write
+   * the string; the rest comes from the same style controls as a text box.
+   */
+  renameAnnotation(target = null) {
+    const ed = this.editor;
+    const e = target || [...ed.selection].find((x) => x.type === T.ANNOT);
+    if (!e) { this.ui.toast('请先选中一个注释', 'warn'); return; }
+    const input = el('input', { class: 'wb-input', value: e.title || '注释', placeholder: '这一条注释的标题' });
+    const dlg = this.ui.dialog('注释标题', el('div', {},
+      el('p', { class: 'wb-hint', text: '标题显示在注释的标题条上；字号、颜色与字体用工具栏「字体」那一格修改。' }),
+      el('div', { class: 'wb-row' }, input),
+    ), {
+      actions: [
+        el('button', { class: 'wb-toggle', type: 'button', text: '取消', onclick: () => dlg.close() }),
+        el('button', {
+          class: 'wb-primary', type: 'button', text: '保存',
+          onclick: () => {
+            const before = ed.snapshot();
+            const v = input.value.trim();
+            e.title = v || '注释';
+            ed.invalidate(elementBoundsSafe(e));
+            ed.commitSnapshot(before, '注释标题');
+            dlg.close();
+          },
+        }),
+      ],
+    });
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); dlg.node?.querySelector('.wb-primary')?.click(); }
+    });
+    requestAnimationFrame(() => { input.focus(); input.select(); });
   }
 
   editAltText() {

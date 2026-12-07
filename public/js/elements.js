@@ -8,6 +8,7 @@
  * are still stored as plain JSON in the same page files.
  */
 import { Rect, rectFromPoints, distToPolyline, distToSegment, pointInPolygon, boundsOfRotatedRect, rotatePoint, polylineIntersectsRect } from './geometry.js';
+import { createPage } from './document.js';
 
 export const T = {
   /* --- types observed in real .note archives ------------------------- */
@@ -33,6 +34,11 @@ export const T = {
   STICKY: 400001,       // { bounds, color, text, textColor, fontSize }
   TABLE: 400002,        // { bounds, rows, cols, cells, ... }
   REACTION: 400003,     // { bounds, emoji }
+  /**
+   * A note pinned to the board: a title bar with a button, and, once opened, a
+   * little whiteboard of its own underneath, `board`.
+   */
+  ANNOT: 400004,
 };
 
 export const POLYGON_SHAPES = new Set([
@@ -45,7 +51,98 @@ export const IS_SHAPE = new Set([
 ]);
 
 export const IS_INK = new Set([T.INK]);
-export const IS_OBJECT = new Set([T.IMAGE, T.TEXT, T.STICKY, T.TABLE, T.REACTION]);
+export const IS_OBJECT = new Set([T.IMAGE, T.TEXT, T.STICKY, T.TABLE, T.REACTION, T.ANNOT]);
+
+/* ------------------------------------------------------------------ *
+ * Annotations
+ *
+ * The element's own box is the *whole* footprint: the title bar, plus the
+ * little whiteboard underneath once it is open.  Everything downstream — the
+ * selection frame, culling, moving, resizing — then works on it unchanged, and
+ * opening or closing one is nothing more than growing or shrinking that box.
+ * ------------------------------------------------------------------ */
+/**
+ * Gap between the note's frame and the little board inside it, in world units.
+ *
+ * The board is inset so the note's own paper shows as a thin band all round it:
+ * that band, plus the hairline on each side, is what makes the board inside the
+ * note read as *inside the note* rather than as part of the board behind it.
+ */
+export const ANNOT_PAD = 6;
+/** Height of the title bar, in world units, for a given font size. */
+export function annotHeaderHeight(e) {
+  const fs = Math.max(9, Number(e.fontSize) || 15);
+  return Math.round(fs * 2.2);
+}
+/** The title bar of an annotation, in world units. */
+export function annotHeaderRect(e) {
+  const b = localBounds(e);
+  return new Rect(b.x, b.y, b.w, Math.min(annotHeaderHeight(e), b.h));
+}
+/** The board under the title bar, inset from the note's frame, or null. */
+export function annotBoardRect(e) {
+  if (!e.expanded) return null;
+  const b = localBounds(e);
+  const header = annotHeaderHeight(e);
+  const w = b.w - ANNOT_PAD * 2;
+  const h = b.h - header - ANNOT_PAD * 2;
+  if (w <= 8 || h <= 8) return null;
+  return new Rect(b.x + ANNOT_PAD, b.y + header + ANNOT_PAD, w, h);
+}
+/** Height of the whole note when it is open, for a given width. */
+export function annotOpenHeight(e) {
+  const b = localBounds(e);
+  return annotHeaderHeight(e) + ANNOT_PAD * 2 + (b.w - ANNOT_PAD * 2) * ANNOT_PAGE_H / ANNOT_PAGE_W;
+}
+/** The square button that opens and closes the note, in world units. */
+export function annotToggleRect(e) {
+  const h = annotHeaderRect(e);
+  const size = Math.min(h.h - 8, 22);
+  return new Rect(h.right - size - 6, h.y + (h.h - size) / 2, size, size);
+}
+/** Default size of a freshly placed note: a title bar and a small board. */
+export const ANNOT_DEFAULT = { w: 330, board: 250 };
+
+export function makeAnnot({
+  bounds, title = '注释', color = '#FFFFFFFF', textColor = '#FF1F1F1F',
+  fontSize = 15, board = null,
+}) {
+  const e = {
+    type: T.ANNOT,
+    bounds: bounds.toString(),
+    title,
+    color,
+    textColor,
+    fontSize,
+    expanded: false,
+    board,
+  };
+  return e;
+}
+
+/**
+ * The little whiteboard behind one annotation.
+ *
+ * It is an ordinary document — the very same shape the main window holds — so
+ * the editor can be pointed at it without knowing it is inside an annotation.
+ * The page is a fixed size and the panel shows it fitted to its width, which
+ * keeps drawing coordinates and screen coordinates a single scale apart.
+ */
+export const ANNOT_PAGE_W = 640;
+export const ANNOT_PAGE_H = 480;
+
+export function annotBoardDoc(e) {
+  if (!e.board) {
+    e.board = {
+      pages: [createPage({ elements: [] })],
+      currentPage: 0,
+      screenWidthPixels: ANNOT_PAGE_W,
+      screenHeightPixels: ANNOT_PAGE_H,
+    };
+  }
+  return e.board;
+}
+
 
 /* ------------------------------------------------------------------ *
  * Palettes — sampled from Microsoft Whiteboard's own colour pickers.
