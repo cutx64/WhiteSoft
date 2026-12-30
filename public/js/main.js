@@ -283,8 +283,8 @@ class App {
 
     if (mod) {
       switch (e.key.toLowerCase()) {
-        case 'z': e.preventDefault(); e.shiftKey ? ed.history.redo() : ed.history.undo(); ed.invalidate(); ed.requestRender(); return true;
-        case 'y': e.preventDefault(); ed.history.redo(); ed.invalidate(); ed.requestRender(); return true;
+        case 'z': e.preventDefault(); this.annotLayer.changeHistory(panel, e.shiftKey); return true;
+        case 'y': e.preventDefault(); this.annotLayer.changeHistory(panel, true); return true;
         case 'a': e.preventDefault(); ed.selectAll(); return true;
         case 'c': e.preventDefault(); ed.copySelection(false); return true;
         case 'x': e.preventDefault(); ed.copySelection(true); return true;
@@ -297,7 +297,7 @@ class App {
     }
 
     if (e.key === 'Delete' || e.key === 'Backspace') {
-      if (ed.selection.size) { e.preventDefault(); ed.deleteSelection(); this.markModified(); }
+      if (ed.selection.size) { e.preventDefault(); ed.deleteSelection(); }
       return true;
     }
     if (e.key === 'Escape') {
@@ -1464,10 +1464,13 @@ class App {
     if (tab.locked) {
       tab.locked = false;
       this.editor.locked = false;
+      this.annotLayer.syncLock();
       ui.toast('已解除锁定，可以继续修改', 'ok', 2000);
       this.syncWorkspace();
       return;
     }
+    // Finish any open annotation text edit before saving or locking the board.
+    for (const { ed } of this.annotLayer.panels.values()) ed.inline?.commit();
     if (tab.dirty) {
       const answer = await this.#askSaveBeforeLock();
       if (answer === 'cancel') return;
@@ -1475,6 +1478,7 @@ class App {
     }
     tab.locked = true;
     this.editor.locked = true;
+    this.annotLayer.syncLock();
     this.editor.currentTool?.cancel?.(this.editor);
     this.editor.setTool('select');
     // Nothing new can arrive now, so a countdown that was running has nothing

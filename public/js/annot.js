@@ -74,6 +74,35 @@ export class AnnotLayer {
     return rec;
   }
 
+  /** Apply the document lock immediately, even if the parent does not repaint. */
+  syncLock() {
+    for (const rec of this.panels.values()) this.#syncPanelLock(rec);
+  }
+
+  #syncPanelLock(rec) {
+    const ed = rec.ed;
+    const locked = this.editor.locked;
+    if (ed.locked === locked) return;
+    ed.locked = locked;
+    if (locked) {
+      ed.currentTool?.cancel?.(ed);
+      ed.setTool('select');
+    }
+  }
+
+  /** The toolbar and keyboard must go through the same guarded history path. */
+  changeHistory(rec, redo = false) {
+    const ed = rec.ed;
+    // Check the parent as well: the child may not have received its next frame.
+    if (this.editor.blockedByLock() || ed.blockedByLock()) return;
+    const label = redo ? ed.history.redo() : ed.history.undo();
+    if (!label) return;
+    ed.invalidate();
+    // Invalidate the parent's cached annotation and mark the document dirty,
+    // just like drawing a new stroke inside it.
+    ed.onContentChange?.();
+  }
+
   /** Zoom one note's board around its middle; Ctrl+= / Ctrl+- while typing in it. */
   zoomBy(rec, factor) {
     const ed = rec?.ed;
@@ -133,7 +162,6 @@ export class AnnotLayer {
     ed.resources = this.editor.resources;
     ed.history = new History();
     ed.setDocument(annotBoardDoc(e), { resources: this.editor.resources, history: ed.history });
-    ed.locked = this.editor.locked;
     ed.onLockedAction = () => this.editor.onLockedAction?.();
 
     const rec = { element: e, body, canvas, tools, ed, buttons: new Map(), width: null, bar: null };
@@ -195,7 +223,7 @@ export class AnnotLayer {
       rec.ed.resize();
       this.#fitCamera(rec);
     }
-    rec.ed.locked = ed.locked;
+    this.#syncPanelLock(rec);
   }
 
   /** The page fills the panel: one world unit is one CSS pixel at zoom 1. */
@@ -227,12 +255,12 @@ export class AnnotLayer {
     const undo = el('button', {
       class: 'wb-annot-tool', type: 'button', title: '撤销', html: icon('undo'),
       onpointerdown: (ev) => ev.preventDefault(),
-      onclick: () => { ed.history.undo(); ed.invalidate(); ed.requestRender(); this.app.markModified?.(); },
+      onclick: () => this.changeHistory(rec),
     });
     const redo = el('button', {
       class: 'wb-annot-tool', type: 'button', title: '重做', html: icon('redo'),
       onpointerdown: (ev) => ev.preventDefault(),
-      onclick: () => { ed.history.redo(); ed.invalidate(); ed.requestRender(); this.app.markModified?.(); },
+      onclick: () => this.changeHistory(rec, true),
     });
     rec.tools.append(undo, redo);
     rec.tools.append(el('span', { class: 'wb-annot-gap' }));
