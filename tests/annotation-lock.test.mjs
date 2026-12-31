@@ -63,6 +63,8 @@ test('annotation history respects document lock and marks successful changes dir
       historyIndex: rec.ed.history.index,
       childLocked: rec.ed.locked,
       parentLocked: app.editor.locked,
+      childTool: rec.ed.tool,
+      revision: app.workspace.active.revision,
       outerIndex: app.editor.history.index,
       dirty: app.modified,
     };
@@ -89,6 +91,7 @@ test('annotation history respects document lock and marks successful changes dir
   await toggleLock();
   const lockedUndo = await state();
   assert.ok(lockedUndo.parentLocked && lockedUndo.childLocked);
+  assert.equal(lockedUndo.childTool, 'select');
   await button('撤销');
   assert.deepEqual(await state(), lockedUndo, 'locked toolbar undo is a no-op');
   await shortcut('z');
@@ -99,6 +102,7 @@ test('annotation history respects document lock and marks successful changes dir
   let current = await state();
   assert.equal(current.count, 0);
   assert.equal(current.historyIndex, -1);
+  assert.equal(current.revision, lockedUndo.revision + 1, 'undo marks one revision');
   assert.equal(current.dirty, true);
   assert.equal(current.outerIndex, lockedUndo.outerIndex);
 
@@ -121,6 +125,7 @@ test('annotation history respects document lock and marks successful changes dir
   current = await state();
   assert.equal(current.count, 1);
   assert.equal(current.dirty, true);
+  assert.equal(current.revision, lockedRedo.revision + 1, 'redo marks one revision');
   await clean();
   await shortcut('z');
   current = await state();

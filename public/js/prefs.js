@@ -20,14 +20,6 @@ export const AUTO_SAVE_CHOICES = [
   { minutes: 30, label: '30 分钟' },
 ];
 
-/**
- * Longest a change may sit unwritten while the board keeps being edited.
- *
- * The idle timer never fires for someone who works without pausing, so a
- * ceiling guarantees the file on disk does not fall arbitrarily far behind.
- */
-export const AUTO_SAVE_MAX_MINUTES = 15;
-
 /** Human label for an idle period in minutes. */
 export function autoSaveLabel(minutes) {
   if (!minutes) return '关闭';
@@ -81,30 +73,22 @@ export const RECENT_LIMIT = 16;
 /**
  * Files opened in this browser, most recent first, one line per file.
  *
- * A browser never reveals a path, so the *name* identifies a file: the same
- * board opened twice — even after an edit changed its size — must not fill the
- * list with copies of itself.  Entries written before this rule existed, or
- * written by an older version, are merged here, newest first, borrowing a
- * handle from the older entry when the newer one has none.
+ * Prefer the stored handle identity so equal file names in different folders
+ * remain independently accessible. Read-only picks carry their file metadata.
  */
 export function recentFiles() {
   const list = getPref('recentFiles', []);
   if (!Array.isArray(list)) return [];
   const out = [];
-  const byKey = new Map();
+  const keys = new Set();
   for (const raw of list) {
     // Older versions also remembered boards living inside a server-side
     // workspace; those entries carry a `path` and are of no use any more.
     if (!raw || !raw.name || raw.path) continue;
     const key = fileKey(raw);
-    const seen = byKey.get(key);
-    if (seen) {
-      if (!seen.handleId && raw.handleId) seen.handleId = raw.handleId;
-      continue;
-    }
-    const entry = { ...raw };
-    byKey.set(key, entry);
-    out.push(entry);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    out.push({ ...raw });
   }
   return out;
 }
@@ -119,15 +103,11 @@ export function recentFiles() {
 export function rememberFile(entry) {
   if (!entry || !entry.name) return recentFiles();
   const key = fileKey(entry);
-  const previous = recentFiles().find((r) => fileKey(r) === key);
   const list = recentFiles().filter((r) => fileKey(r) !== key);
   list.unshift({
     at: Date.now(),
     kind: 'note',
     source: 'local',
-    // Opening without a handle, by drag and drop, must not forget where the file
-    // lives for the next time.
-    ...(previous?.handleId && !entry.handleId ? { handleId: previous.handleId } : {}),
     ...entry,
   });
   const trimmed = list.slice(0, RECENT_LIMIT);
@@ -135,10 +115,10 @@ export function rememberFile(entry) {
   return trimmed;
 }
 
-/** Identity of a remembered file: its name, a browser never gives us a path. */
 export function fileKey(entry) {
   if (!entry || !entry.name) return '';
-  return `name:${String(entry.name).normalize('NFC').toLowerCase()}`;
+  if (entry.handleId) return `handle:${entry.handleId}`;
+  return `${entry.kind || 'note'}:${String(entry.name).normalize('NFC').toLowerCase()}:${entry.size || 0}:${entry.lastModified || 0}`;
 }
 
 /** Forget every remembered file. */

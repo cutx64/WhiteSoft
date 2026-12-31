@@ -2,19 +2,15 @@
  * PDF support: opens a PDF once and hands out rasterised page bitmaps on
  * demand, scaled to whatever resolution the current zoom level needs.
  */
-import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
+import { Rect } from './geometry.js';
 
 /** CJK / CID font data — required for the Chinese text in most imported PDFs. */
 const CMAP_URL = new URL('../vendor/pdfjs/cmaps/', import.meta.url).href;
 const STANDARD_FONTS_URL = new URL('../vendor/pdfjs/standard_fonts/', import.meta.url).href;
 
-export { pdfjsLib };
-
-const MAX_BUCKET = 4;
-const MIN_BUCKET = 0.5;
 const MAX_CACHE_ENTRIES = 24;
+const MAX_CACHE_PIXELS = 32 * 1024 * 1024;
+const RASTER_WIDTHS = [96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384];
 
 /**
  * A ceiling for one PDF raster, so a request can never be absurd.
@@ -26,10 +22,14 @@ const MAX_CACHE_ENTRIES = 24;
  * sane, and `getPageBitmap` then halves the raster until the browser really
  * paints it, so the answer adapts to the machine instead of trusting a limit.
  */
-const MAX_RASTER_AREA = 200 * 1024 * 1024;
+const MAX_RASTER_AREA = 24 * 1024 * 1024;
 const MAX_RASTER_DIM = 16384;
+const MAX_DETAIL_PIXELS = 8 * 1024 * 1024;
+const MAX_DETAIL_DIM = 8192;
 
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+function rasterWidth(targetWidth) {
+  return RASTER_WIDTHS.find((width) => width >= targetWidth) || MAX_RASTER_DIM;
+}
 
 /** The largest scale whose whole-page raster stays under the ceiling. */
 function ceilingScale(base) {
@@ -38,25 +38,17 @@ function ceilingScale(base) {
   return Math.min(byDim, byArea);
 }
 
-/** Is this canvas one the browser allocated but never actually drew into? */
 function canvasIsBlank(canvas) {
-  try {
-    const c = document.createElement('canvas');
-    c.width = 32;
-    c.height = 32;
-    const ctx = c.getContext('2d', { alpha: false });
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, 32, 32);
-    ctx.drawImage(canvas, 0, 0, 32, 32);
-    const d = ctx.getImageData(0, 0, 32, 32).data;
-    let dark = 0;
-    for (let i = 0; i < d.length; i += 4) {
-      if (d[i] < 240 || d[i + 1] < 240 || d[i + 2] < 240) dark++;
-    }
-    return dark <= 2;
-  } catch {
-    return false;
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d', { alpha: false });
+  ctx.drawImage(canvas, 0, 0, c.width, c.height);
+  const data = ctx.getImageData(0, 0, c.width, c.height).data;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] < 253 || data[i + 1] < 253 || data[i + 2] < 253) return false;
   }
+  return true;
 }
 
 export class PdfManager {
@@ -64,10 +56,11 @@ export class PdfManager {
     this.doc = null;
     this.docKey = null;
     this.pageCount = 0;
-    /** @type {Map<string, {canvas:any, w:number, h:number, used:number}>} */
+    this.generation = 0;
+    this.loadingTask = null;
+    this.cachePixels = 0;
     this.cache = new Map();
     this.loading = new Map();
-    this.onReady = null;
     this.pageSizes = new Map();
     /** @type {Map<number, boolean>} pageNumber -> "this page is blank white" */
     this.blankPages = new Map();
@@ -76,29 +69,49 @@ export class PdfManager {
   get isOpen() { return !!this.doc; }
 
   async open(src, key = null) {
-    if (this.docKey && key && this.docKey === key) return this;
-    await this.close();
+    if (this.doc && key && this.docKey === key) return this;
+    const closed = this.close();
+    const generation = this.generation;
+    await closed;
+    const pdfjsLib = await import('../vendor/pdfjs/pdf.min.mjs');
+    if (generation !== this.generation) return null;
+    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
     const params = typeof src === 'string'
       ? { url: src }
       : { data: src instanceof Uint8Array ? src.slice() : new Uint8Array(src) };
-    this.doc = await pdfjsLib.getDocument({
+    const task = pdfjsLib.getDocument({
       ...params,
       isEvalSupported: false,
       cMapUrl: CMAP_URL,
       cMapPacked: true,
       standardFontDataUrl: STANDARD_FONTS_URL,
       useSystemFonts: true,
-    }).promise;
+    });
+    this.loadingTask = task;
+    let doc;
+    try {
+      doc = await task.promise;
+    } catch (err) {
+      if (generation !== this.generation) return null;
+      await this.close();
+      throw err;
+    }
+    if (generation !== this.generation) return null;
+    this.doc = doc;
     this.docKey = key || (typeof src === 'string' ? src : 'local');
     this.pageCount = this.doc.numPages;
     return this;
   }
 
   async close() {
-    if (this.doc) { try { await this.doc.destroy(); } catch {} }
+    this.generation++;
+    const task = this.loadingTask;
+    this.loadingTask = null;
     this.doc = null; this.docKey = null; this.pageCount = 0;
     this.cache.clear(); this.loading.clear(); this.pageSizes.clear();
+    this.cachePixels = 0;
     this.blankPages.clear();
+    if (task) { try { await task.destroy(); } catch {} }
   }
 
   /**
@@ -109,42 +122,30 @@ export class PdfManager {
    * like one without any backdrop at all.  The page is rasterised small once
    * and its pixels sampled; the answer is cached for the document's lifetime.
    */
-  async pageIsBlank(pageNumber) {
-    if (!this.doc) return true;
+  async pageIsBlank(pageNumber, bitmap) {
+    if (!this.doc) return false;
     if (this.blankPages.has(pageNumber)) return this.blankPages.get(pageNumber);
-    let blank = true;
+    const doc = this.doc;
     try {
-      const bitmap = await this.getPageBitmap(pageNumber, 96);
-      if (bitmap) {
-        const c = document.createElement('canvas');
-        c.width = 32;
-        c.height = 32;
-        const ctx = c.getContext('2d', { alpha: false });
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, c.width, c.height);
-        ctx.drawImage(bitmap, 0, 0, c.width, c.height);
-        const d = ctx.getImageData(0, 0, c.width, c.height).data;
-        let dark = 0;
-        for (let i = 0; i < d.length; i += 4) {
-          if (d[i] < 240 || d[i + 1] < 240 || d[i + 2] < 240) dark++;
-        }
-        // a couple of stray pixels are antialiasing, not content
-        blank = dark <= Math.max(2, (d.length / 4) * 0.01);
-      }
+      const canvas = bitmap || await this.getPageBitmap(pageNumber, 128);
+      if (!canvas || this.doc !== doc) return false;
+      const blank = canvasIsBlank(canvas);
+      this.blankPages.set(pageNumber, blank);
+      return blank;
     } catch (err) {
       console.warn('pdf blank check failed', pageNumber, err);
+      return false;
     }
-    this.blankPages.set(pageNumber, blank);
-    return blank;
   }
 
   async getPageSize(pageNumber) {
     if (!this.doc) return null;
     if (this.pageSizes.has(pageNumber)) return this.pageSizes.get(pageNumber);
-    const page = await this.doc.getPage(pageNumber);
+    const doc = this.doc;
+    const page = await doc.getPage(pageNumber);
     const vp = page.getViewport({ scale: 1 });
     const size = { width: vp.width, height: vp.height };
-    this.pageSizes.set(pageNumber, size);
+    if (this.doc === doc) this.pageSizes.set(pageNumber, size);
     return size;
   }
 
@@ -159,59 +160,132 @@ export class PdfManager {
    * is retried at half the resolution, so the backdrop may be softer than
    * asked but is never missing.
    */
-  async getPageBitmap(pageNumber, targetWidth) {
-    if (!this.doc) return null;
-    const bucket = Math.min(MAX_BUCKET, Math.max(MIN_BUCKET, roundBucket(targetWidth / 800)));
-    const key = `${pageNumber}@${bucket}`;
+  getPageBitmap(pageNumber, targetWidth) {
+    const width = rasterWidth(targetWidth);
+    return this.#getRaster(pageNumber, `page:${width}`, width, null);
+  }
+
+  async #getRaster(pageNumber, variant, width, detail) {
+    const doc = this.doc;
+    if (!doc) return null;
+    const key = `${pageNumber}@${variant}`;
     const hit = this.cache.get(key);
-    if (hit) { hit.used = performance.now(); return hit.canvas; }
+    if (hit) {
+      this.cache.delete(key);
+      this.cache.set(key, hit);
+      return hit;
+    }
     if (this.loading.has(key)) return this.loading.get(key);
 
     const job = (async () => {
-      const page = await this.doc.getPage(pageNumber);
+      const page = await doc.getPage(pageNumber);
       const base = page.getViewport({ scale: 1 });
-      let scale = Math.min((targetWidth * bucket) / base.width, ceilingScale(base));
-      let canvas = null;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const vp = page.getViewport({ scale });
-        canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.ceil(vp.width));
-        canvas.height = Math.max(1, Math.ceil(vp.height));
-        const ctx = canvas.getContext('2d', { alpha: false });
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        // eslint-disable-next-line no-await-in-loop
-        await page.render({ canvasContext: ctx, viewport: vp, intent: 'display' }).promise;
-        // A blank raster for a page that is not blank means the browser dropped
-        // the drawing: that resolution is out of reach here.
-        const knownBlank = this.blankPages.get(pageNumber) === true;
-        if (knownBlank || scale <= 1 || !canvasIsBlank(canvas)) break;
-        scale /= 2;
+      let scale = detail ? width / base.width : Math.min(width / base.width, ceilingScale(base));
+      try {
+        for (let attempt = 0; attempt < 6 && this.doc === doc; attempt++, scale /= 2) {
+          const vp = page.getViewport({ scale });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.ceil(vp.width * (detail?.w ?? 1)));
+          canvas.height = Math.max(1, Math.ceil(vp.height * (detail?.h ?? 1)));
+          try {
+            const ctx = canvas.getContext('2d', { alpha: false });
+            if (!ctx) throw new Error('无法分配 PDF 画布');
+            const transform = detail ? [
+              canvas.width / (vp.width * detail.w), 0, 0, canvas.height / (vp.height * detail.h),
+              -canvas.width * detail.x / detail.w, -canvas.height * detail.y / detail.h,
+            ] : undefined;
+            await page.render({ canvasContext: ctx, viewport: vp, transform, intent: 'display' }).promise;
+            if (this.doc !== doc) return null;
+            if (!ctx.getImageData(0, 0, 1, 1).data[3]) throw new Error('PDF 画布不可读');
+            this.cache.set(key, canvas);
+            this.cachePixels += canvas.width * canvas.height;
+            this.#evict();
+            return canvas;
+          } catch (err) {
+            canvas.width = canvas.height = 0;
+            if (this.doc !== doc) return null;
+            if (attempt === 5) throw err;
+          }
+        }
+        return null;
+      } finally {
+        if (this.doc === doc) page.cleanup();
       }
-      page.cleanup();
-      this.cache.set(key, { canvas, w: canvas.width, h: canvas.height, used: performance.now() });
-      this.#evict();
-      this.loading.delete(key);
-      if (this.onReady) this.onReady();
-      return canvas;
     })();
     this.loading.set(key, job);
-    job.catch(() => this.loading.delete(key));
-    return job;
+    try { return await job; }
+    finally { if (this.loading.get(key) === job) this.loading.delete(key); }
   }
 
   #evict() {
-    if (this.cache.size <= MAX_CACHE_ENTRIES) return;
-    const list = [...this.cache.entries()].sort((a, b) => a[1].used - b[1].used);
-    for (let i = 0; i < list.length - MAX_CACHE_ENTRIES; i++) this.cache.delete(list[i][0]);
+    for (const [key, canvas] of this.cache) {
+      if (this.cache.size <= MAX_CACHE_ENTRIES && this.cachePixels <= MAX_CACHE_PIXELS) break;
+      this.cache.delete(key);
+      this.cachePixels -= canvas.width * canvas.height;
+    }
+  }
+
+  /** At a deep zoom keep a small whole-page preview and rasterise the visible region. */
+  viewportPlan(frames, view, scale) {
+    const plans = frames.map((frame) => {
+      const bounds = Rect.parse(frame.bounds);
+      const width = rasterWidth(frameWidth(frame) * scale);
+      const height = width * bounds.h / bounds.w;
+      if (!(bounds.w > 0 && bounds.h > 0)) return { frame, width, key: width };
+      if (!bounds.intersects(view)) return { frame, key: 'offscreen' };
+      const screenPixels = view.w * view.h * scale * scale;
+      if (width * height <= Math.max(4 * 1024 * 1024, 3 * screenPixels)
+        && Math.max(width, height) <= 6144) return { frame, width, key: width };
+
+      // Pan in half-viewport steps. The extra margin keeps the high-resolution
+      // patch on screen during small pans without asking PDF.js to render again.
+      const bucket = Math.ceil(Math.log2(scale) * 4);
+      const bucketScale = 2 ** (bucket / 4);
+      const cellW = Math.max(1, Math.ceil(view.w * scale / bucketScale / 2));
+      const cellH = Math.max(1, Math.ceil(view.h * scale / bucketScale / 2));
+      const cellX = Math.floor((view.cx - bounds.x) / cellW);
+      const cellY = Math.floor((view.cy - bounds.y) / cellH);
+      const left = Math.max(0, (cellX - 1) * cellW);
+      const top = Math.max(0, (cellY - 1) * cellH);
+      const right = Math.min(bounds.w, (cellX + 2) * cellW);
+      const bottom = Math.min(bounds.h, (cellY + 2) * cellH);
+      if (right <= left || bottom <= top) return { frame, width: 1024, key: 1024 };
+      const w = right - left, h = bottom - top;
+      const detailScale = Math.min(bucketScale, Math.sqrt(MAX_DETAIL_PIXELS / (w * h)), MAX_DETAIL_DIM / Math.max(w, h));
+      const detail = { x: left / bounds.w, y: top / bounds.h, w: w / bounds.w, h: h / bounds.h };
+      const detailBounds = new Rect(bounds.x + left, bounds.y + top, w, h);
+      const detailKey = `detail:${bounds.w},${bounds.h}:${bucket}:${left},${top},${w},${h}`;
+      return { frame, width: 1024, detail, detailBounds, detailWidth: bounds.w * detailScale, key: detailKey };
+    });
+    return { plans, key: plans.map(({ frame, key }) => `${frame.pageNumber}:${frame.bounds}@${key}`).join('|') };
+  }
+
+  async bitmapsForViewport(plans, previous, isCurrent) {
+    const out = [];
+    for (let i = 0; i < plans.length && isCurrent(); i++) {
+      const { frame, width, detail, detailBounds, detailWidth, key } = plans[i];
+      const old = previous?.[i];
+      const sameFrame = old?.pageNumber === frame.pageNumber && old.bounds === frame.bounds;
+      let bitmap = sameFrame ? old.bitmap : null;
+      let detailBitmap = null;
+      try {
+        if (width && (!detail || !bitmap || bitmap.width > width)) {
+          bitmap = await this.getPageBitmap(frame.pageNumber, width) || bitmap;
+        }
+        if (detail && isCurrent()) detailBitmap = await this.#getRaster(frame.pageNumber, key, detailWidth, detail);
+      } catch (err) {
+        console.warn('pdf render failed', frame.pageNumber, err);
+      }
+      out.push({ ...frame, bitmap, detail: detailBitmap ? { bitmap: detailBitmap, bounds: detailBounds } : null });
+    }
+    return out;
   }
 
   /** Bitmaps for every page referenced by a whiteboard page. */
   async bitmapsFor(pdfPages, zoom, dpr) {
     const out = [];
     for (const pp of pdfPages) {
-      const bounds = pp.bounds.split(',').map(Number);
-      const target = Math.max(64, bounds[2] * zoom * dpr);
+      const target = frameWidth(pp) * zoom * dpr;
       let bitmap = null;
       try { bitmap = await this.getPageBitmap(pp.pageNumber, target); } catch (err) { console.warn('pdf render failed', pp.pageNumber, err); }
       out.push({ ...pp, bitmap });
@@ -220,9 +294,7 @@ export class PdfManager {
   }
 }
 
-function roundBucket(v) {
-  const steps = [0.5, 0.75, 1, 1.5, 2, 3, 4];
-  let best = steps[0];
-  for (const s of steps) if (Math.abs(s - v) < Math.abs(best - v)) best = s;
-  return best;
+function frameWidth(frame) {
+  const width = Number(frame.bounds?.split(',')[2]);
+  return width > 0 && Number.isFinite(width) ? width : 96;
 }

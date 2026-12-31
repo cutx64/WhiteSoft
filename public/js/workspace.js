@@ -39,6 +39,7 @@ export class DocTab {
     /** Toolbar state while this board is not the one on screen, see Editor.captureToolState. */
     this.tools = null;
     this.dirty = false;
+    this.revision = 0;
     this.pristine = true;
     /** Read-only while set: the board still pans and zooms, nothing changes. */
     this.locked = false;
@@ -103,7 +104,10 @@ export class Workspace {
     const next = this.tabs.find((t) => t.id === id);
     if (!next) return;
     const current = this.active;
-    if (current) current.captureView(this.editor);
+    if (current) {
+      this.editor.commitInlineEditor();
+      current.captureView(this.editor);
+    }
     this.activeId = id;
     this.show(next);
     this.onChange?.();
@@ -149,11 +153,11 @@ export class Workspace {
    * Close a tab. Returns the id that should be shown next, or null when the
    * last tab went away.
    */
-  close(id) {
+  close(id, { retainResources = false } = {}) {
     const i = this.tabs.findIndex((t) => t.id === id);
     if (i < 0) return this.activeId;
     const [gone] = this.tabs.splice(i, 1);
-    gone.resources.clear();
+    if (!retainResources) gone.resources.clear();
     if (this.activeId !== id) {
       this.onChange?.();
       return this.activeId;

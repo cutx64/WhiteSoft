@@ -1,4 +1,4 @@
-﻿/**
+/**
  * User interface.
  *
  * Layout follows Microsoft Whiteboard for Windows: a slim title bar, an
@@ -8,13 +8,13 @@
  * navigator with its page-number box.
  */
 import { el, $, $$, argbToHex, hexToArgb, argbAlpha, formatBytes, clamp, argbToRgba } from './util.js';
-import { SceneRenderer, renderOptions } from './render.js';
+import { SceneRenderer, drawElement, preparePageMath, renderOptions } from './render.js';
 import { SelectionBar } from './selectionbar.js';
 import { T, PALETTE, GRADIENTS, REACTIONS, TEXT_FONTS } from './elements.js';
 import { MATH_FONTS, DEFAULT_MATH_FONT } from './mathtext.js';
 import { colorPicker, parseColor } from './colorpicker.js';
 import { drawSplitPreview } from './imagesplit.js';
-import { AUTO_SAVE_CHOICES, AUTO_SAVE_MAX_MINUTES, autoSaveLabel } from './prefs.js';
+import { AUTO_SAVE_CHOICES, autoSaveLabel } from './prefs.js';
 
 export const ICONS = {
   menu: '<path d="M3 6h18M3 12h18M3 18h18"/>',
@@ -78,6 +78,10 @@ function svg(paths, size = 20) {
 const THUMB_W = 56;
 const THUMB_H = 74;
 
+const pageDescription = (page) => page.pdfPages?.length
+  ? `PDF p${page.pdfPages[0].pageNumber}`
+  : (page.elements.length ? `${page.elements.length} 项` : '空白');
+
 const btn = (icon, title, onClick, cls = '') =>
   el('button', { class: `wb-btn ${cls}`, title, html: svg(ICONS[icon] || icon), onclick: onClick, type: 'button' });
 
@@ -91,7 +95,8 @@ export class UI {
     this.build();
     this.editor.onToolChange = () => this.syncTools();
     this.editor.onSelectionChange = () => this.syncSelection();
-    this.editor.onChange = () => { this.syncStatus(); this.#scheduleThumbRefresh(); };
+    this.editor.onChange = () => this.syncStatus();
+    this.editor.onOtherPageChange = (page) => this.notePageEdit(page);
     this.editor.onCameraChange = () => this.syncZoom();
   }
 
@@ -112,8 +117,11 @@ export class UI {
           app.editor.blockedByLock();
           return;
         }
+        if (doc.name === next) return;
         doc.name = next;
-        app.workspace?.touch();
+        doc._customName = true;
+        app.markModified();
+        app.syncWorkspace();
       },
     });
     this.saveState = el('span', { class: 'wb-savestate', text: '' });
@@ -385,9 +393,10 @@ export class UI {
   }
 
   syncZoom() {
-    if (document.activeElement === this.zoomInput) return;
-    const z = this.editor.camera.zoom;
-    this.zoomInput.value = (z < 0.1 ? z.toFixed(1) : Math.round(z * 100)) + '%';
+    const percent = Math.round(this.editor.camera.zoom * 100);
+    const value = `${percent}%`;
+    if (document.activeElement !== this.zoomInput && this.zoomInput.value !== value) this.zoomInput.value = value;
+    this.#syncPageStatus();
   }
 
   /** Apply whatever percentage the user typed into the zoom box. */
@@ -411,22 +420,33 @@ export class UI {
 
   syncPageNav() {
     const ed = this.editor;
-    this.pageInput.value = String(ed.pageIndex + 1);
-    this.pageTotal.textContent = `/ ${ed.pageCount}`;
+    const number = String(ed.pageIndex + 1);
+    if (document.activeElement !== this.pageInput && this.pageInput.value !== number) this.pageInput.value = number;
+    const total = `/ ${ed.pageCount}`;
+    if (this.pageTotal.textContent !== total) this.pageTotal.textContent = total;
+    this.#syncPageStatus();
+  }
+
+  #syncPageStatus() {
+    const ed = this.editor;
     const p = ed.page;
     const pdfPage = p.pdfPages && p.pdfPages.length ? ` · PDF 第 ${p.pdfPages[0].pageNumber} 页` : '';
     // The idle countdown restarts on every edit, so it is announced here: this
     // line is repainted on each change, so the time shown is always current.
     let idle = '';
     if (this.app?.autoSaveMinutes && this.app.modified && this.app.autoSaveDeadline) {
-      const when = new Date(this.app.autoSaveDeadline)
-        .toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-      idle = ` · 自动保存 ${when}`;
+      const minute = Math.floor(this.app.autoSaveDeadline / 60000);
+      if (minute !== this._idleMinute) {
+        this._idleMinute = minute;
+        this._idleTime = new Date(minute * 60000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+      }
+      idle = ` · 自动保存 ${this._idleTime}`;
     } else if (this.app?.autoSaveMinutes) {
       idle = ` · 自动保存（空闲 ${autoSaveLabel(this.app.autoSaveMinutes)}）`;
     }
-    this.statusRight.textContent =
+    const status =
       `画纸 ${ed.pageIndex + 1}/${ed.pageCount}${pdfPage} · ${p.elements.length} 个元素 · ${Math.round(ed.camera.zoom * 100)}%${idle}`;
+    if (this.statusRight.textContent !== status) this.statusRight.textContent = status;
   }
 
   jumpToInput() {
@@ -641,23 +661,27 @@ export class UI {
     // The per-page identity makes the signature order-sensitive: dragging a page
     // to another position has to rebuild the list, not just mark it active.
     for (const p of ed.doc.pages) {
-      s += '|' + this.#pageId(p) + ':' + p.elements.length + ':' + ((p.pdfPages && p.pdfPages.length) || 0);
+      s += '|' + this.#pageId(p);
     }
     return s;
   }
 
   #markActivePage() {
-    const items = this.pagesList.children;
-    for (let i = 0; i < items.length; i++) items[i].classList.toggle('active', i === this.editor.pageIndex);
-    this.pagesList.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+    const index = this.editor.pageIndex;
+    const next = this.pagesList.children[index];
+    if (next === this._activePageRow) return;
+    this._activePageRow?.classList.remove('active');
+    this._activePageRow = next;
+    next?.classList.add('active');
+    next?.scrollIntoView({ block: 'nearest' });
   }
 
   syncPages() {
     const ed = this.editor;
     // Previews are keyed by page identity, so a new board can never show an old
     // one's snapshot; this just frees them when the document changes.
-    if (this._thumbDocId !== ed.doc.id) {
-      this._thumbDocId = ed.doc.id;
+    if (this._thumbDoc !== ed.doc) {
+      this._thumbDoc = ed.doc;
       this.invalidateThumbs();
     }
     if (this.pagesPanel.classList.contains('hidden')) return;
@@ -691,8 +715,8 @@ export class UI {
         ondragleave: () => item.classList.remove('dragover'),
         ondrop: (e) => {
           e.preventDefault(); item.classList.remove('dragover');
-          const from = Number(e.dataTransfer.getData('text/wb-page'));
-          if (Number.isFinite(from)) ed.movePage(from, i);
+          const value = e.dataTransfer.getData('text/wb-page');
+          if (value) ed.movePage(Number(value), i);
           this.syncPages();
         },
       },
@@ -701,9 +725,7 @@ export class UI {
           el('span', { class: 'wb-pagenum', text: String(i + 1) }),
           el('span', {
             class: 'wb-pagedesc',
-            text: page.pdfPages && page.pdfPages.length
-              ? `PDF p${page.pdfPages[0].pageNumber}`
-              : (page.elements.length ? `${page.elements.length} 项` : '空白'),
+            text: pageDescription(page),
           }),
         ),
         el('div', { class: 'wb-pageitemactions' },
@@ -716,19 +738,27 @@ export class UI {
     });
     this.pagesList.textContent = '';
     this.pagesList.append(frag);
-    this.pagesList.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+    this.#markActivePage();
   }
 
   /* ---- lazy thumbnail rendering ---- */
   queueThumb(index, canvas) {
-    // Keyed by the *page*, not by the row: after a drag-reorder every row still
-    // shows its own page's preview, and no re-render is needed.
-    const key = this.thumbKey(index);
+    const { doc, pdf, resources } = this.editor;
+    const page = doc.pages[index];
+    if (!canvas.isConnected || !page) return;
+    const key = this.#pageId(page);
     const cached = this.thumbCache?.get(key);
-    if (cached) { canvas.getContext('2d').drawImage(cached, 0, 0, canvas.width, canvas.height); return; }
+    if (cached) {
+      this.thumbCache.delete(key);
+      this.thumbCache.set(key, cached);
+      canvas.width = cached.width;
+      canvas.height = cached.height;
+      canvas.getContext('2d').drawImage(cached, 0, 0);
+      return;
+    }
     if (!this.thumbCache) this.thumbCache = new Map();
     this.thumbQueue = this.thumbQueue || [];
-    this.thumbQueue.push({ index, canvas: new WeakRef(canvas) });
+    this.thumbQueue.push({ doc, page, pdf, resources, key, bounds: this.editor.boundsOfPage(index), canvas: new WeakRef(canvas) });
     this.pumpThumbs();
   }
 
@@ -738,70 +768,50 @@ export class UI {
     while (this.thumbQueue && this.thumbQueue.length) {
       const job = this.thumbQueue.shift();
       const canvas = job.canvas.deref();
-      if (!canvas) continue;
-      try { await this.renderThumb(job.index, canvas); } catch (err) { console.warn('thumb failed', job.index, err); }
+      if (!canvas?.isConnected || this.editor.doc !== job.doc) continue;
+      try { await this.renderThumb(job, canvas); } catch (err) { console.warn('thumb failed', err); }
       await new Promise((r) => setTimeout(r, 0));
     }
     this.thumbRunning = false;
   }
 
-  /**
-   * One renderer per thumbnail canvas.
-   *
-   * A `SceneRenderer` always draws into the canvas it was constructed with, so
-   * a single shared instance painted every preview into whichever canvas asked
-   * first and left the rest blank.  The map is weak, so renderers disappear
-   * together with the canvases of a rebuilt list.
-   */
-  #thumbRendererFor(canvas) {
-    if (!this._thumbRenderers) this._thumbRenderers = new WeakMap();
-    let renderer = this._thumbRenderers.get(canvas);
-    if (!renderer) {
-      renderer = new SceneRenderer(canvas);
-      this._thumbRenderers.set(canvas, renderer);
-    }
-    return renderer;
-  }
-
-  async renderThumb(index, canvas) {
-    const ed = this.editor;
-    const page = ed.doc.pages[index];
-    if (!page) return;
-    const b = ed.boundsOfPage(index);
+  async renderThumb({ page, doc, pdf, resources, bounds: b, key }, canvas) {
     if (!b.w || !b.h) return;
     // Rasterise at twice the size of the CSS box: a page preview has to stay
     // readable on a HiDPI screen without rasterising the page at display size.
     const scale = Math.min((THUMB_W * 2) / b.w, (THUMB_H * 2) / b.h);
     const cw = Math.max(16, Math.round(b.w * scale));
     const ch = Math.max(16, Math.round(b.h * scale));
-    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
-    let pdfPages = (page.pdfPages || []).map((p) => ({ ...p }));
-    if (pdfPages.length && ed.pdf.isOpen) {
-      // …and rasterise the PDF backdrop at that same doubled size, so the
-      // preview shows text instead of grey mush.
-      try { pdfPages = await ed.pdf.bitmapsFor(pdfPages, scale * 2, 1); } catch { /* keep frames */ }
-    }
-    try { await ed.resources.loadForPage(page); } catch { /* ignore */ }
-    const renderer = this.#thumbRendererFor(canvas);
-    // The viewport is the thumbnail in *device* pixels, dpr 1 below, not the
-    // page's world size: passing the world size made the renderer resize the
-    // canvas to e.g. 1152×1636, draw the page into a corner of it, and the CSS
-    // then squeezed that whole canvas into 46×60 — a blank-looking preview.
-    renderer.render({
+    const frames = page.pdfPages || [];
+    const [pdfPages, images, mathImages] = await Promise.all([
+      frames.length && pdf.isOpen ? pdf.bitmapsFor(frames, scale, 1) : frames,
+      resources.loadForPage(page),
+      preparePageMath(page, scale).catch(() => null),
+    ]);
+    if (!canvas.isConnected || this.editor.doc !== doc || doc.pages[Number(canvas.dataset.index)] !== page) return;
+    const snap = document.createElement('canvas');
+    new SceneRenderer(snap).render({
+      direct: true,
       page, camera: { x: b.x, y: b.y, zoom: scale }, view: { w: cw, h: ch }, dpr: 1,
-      version: Math.random(),
-      images: ed.resources.images,
-      backgroundColor: argbToRgba(ed.doc.backgroundColor || '#FFFFFFFF'),
+      images, mathImages,
+      backgroundColor: argbToRgba(doc.backgroundColor || '#FFFFFFFF'),
       background: null,
       pdfPages, live: null, overlay: null,
     });
-    const snap = document.createElement('canvas');
-    snap.width = cw; snap.height = ch;
-    snap.getContext('2d').drawImage(canvas, 0, 0);
-    this.thumbCache.set(this.#pageId(page), snap);
+    canvas.width = cw;
+    canvas.height = ch;
+    canvas.getContext('2d').drawImage(snap, 0, 0);
+    this.thumbCache.set(key, snap);
+    if (this.thumbCache.size > 100) this.thumbCache.delete(this.thumbCache.keys().next().value);
   }
 
-  invalidateThumbs() { this.thumbCache?.clear(); }
+  invalidateThumbs({ refresh = false } = {}) {
+    this.thumbCache?.clear();
+    if (refresh) {
+      this._pagesSig = null;
+      this.syncPages();
+    }
+  }
 
   /**
    * Repaint the pen indicators of the open flyout.
@@ -831,7 +841,7 @@ export class UI {
   invalidateThumb(index) {
     this.thumbCache?.delete(this.thumbKey(index));
     const canvas = this.pagesList?.querySelector(`.wb-thumbcanvas[data-index="${index}"]`);
-    if (canvas) this.queueThumb(index, canvas);
+    if (canvas) this.thumbObserver?.observe(canvas);
   }
 
   /**
@@ -841,12 +851,22 @@ export class UI {
    * debounced: the panel then follows what the user just drew without
    * re-rendering a preview on every pointer event.
    */
-  #scheduleThumbRefresh() {
+  notePageEdit(page = this.editor.page) {
+    this.thumbCache?.delete(this.#pageId(page));
     if (this.pagesPanel.classList.contains('hidden')) return;
+    this._editedPages ||= new Set();
+    this._editedPages.add(page);
     clearTimeout(this._thumbTimer);
     this._thumbTimer = setTimeout(() => {
       this._thumbTimer = null;
-      this.invalidateThumb(this.editor.pageIndex);
+      for (const edited of this._editedPages) {
+        const index = this.editor.doc.pages.indexOf(edited);
+        if (index < 0) continue;
+        const desc = this.pagesList.children[index]?.querySelector('.wb-pagedesc');
+        if (desc) desc.textContent = pageDescription(edited);
+        this.invalidateThumb(index);
+      }
+      this._editedPages.clear();
     }, 350);
   }
 
@@ -1045,8 +1065,41 @@ export class UI {
         }),
       ));
     });
+    const tipRow = el('div', { class: 'wb-pentips', role: 'group', 'aria-label': '笔尖' });
+    const previewPoints = [
+      { x: 5, y: 20, pr: 0.36 }, { x: 15, y: 12, pr: 0.7 }, { x: 27, y: 9, pr: 0.96 },
+      { x: 39, y: 16, pr: 0.78 }, { x: 47, y: 18, pr: 0.53 }, { x: 58, y: 13, pr: 0.42 },
+    ];
+    const previewScale = Math.min(3, Math.ceil(window.devicePixelRatio || 1));
+    const previewInk = document.createElement('canvas').getContext('2d');
+    previewInk.fillStyle = getComputedStyle(anchor).color;
+    const previewColor = hexToArgb(previewInk.fillStyle);
+    for (const [id, label, title] of [
+      ['round', '圆笔', '圆头笔尖，支持数位笔压感'],
+      ['brush', '软笔', '带顿笔和尖收，鼠标速度或数位笔压力控制粗细'],
+      ['chisel', '斜尖笔', '固定角度的斜尖，沿不同方向书写时粗细不同'],
+    ]) {
+      const tip = id === 'round' ? undefined : id;
+      const preview = el('canvas', { width: 64 * previewScale, height: 28 * previewScale, 'aria-hidden': 'true' });
+      const ctx = preview.getContext('2d');
+      ctx.scale(previewScale, previewScale);
+      drawElement(ctx, {
+        type: T.INK, brushTip: tip, width: 9, stroke: previewColor,
+        inks: tip ? previewPoints : previewPoints.map((point) => ({ ...point, pr: 0.5 })),
+      }, { scale: previewScale });
+      tipRow.append(el('button', {
+        class: 'wb-toggle wb-pentip', type: 'button', title,
+        'aria-pressed': String(ed.pen.brushTip === tip),
+        dataset: { brushTip: id },
+        onclick: (e) => {
+          ed.pen.brushTip = tip;
+          for (const button of tipRow.children) button.setAttribute('aria-pressed', String(button === e.currentTarget));
+        },
+      }, preview, el('span', { text: label })));
+    }
     const content = el('div', { class: 'wb-flyout-body' },
       el('div', { class: 'wb-flyout-label', text: '笔 · 3 支可分别自定义' }), penRow,
+      tipRow,
       this.slider('粗细', ed.pen.width, 1, 20, 1, (v) => { ed.pen.width = v; }, (v) => String(Math.round(v))),
       this.slider('不透明度', ed.pen.opacity * 100, 0, 100, 5, (v) => { ed.pen.opacity = v / 100; }, (v) => String(Math.round(v))),
       this.colorField({
@@ -1664,6 +1717,14 @@ export class UI {
   openBackgroundFlyout(anchor) {
     if (this.flyoutAnchor === anchor) return this.closeFlyout();
     const ed = this.editor;
+    const doc = ed.doc;
+    const applyColor = (color) => {
+      if (ed.doc !== doc || doc.backgroundColor === color || ed.blockedByLock()) return;
+      doc.backgroundColor = color;
+      ed.invalidate();
+      ed.onContentChange?.();
+      this.invalidateThumbs({ refresh: true });
+    };
     const styles = [['none', '无', 'none'], ['grid', '方格', 'grid'], ['lines', '横线', 'lines'], ['dots', '点阵', 'dots']];
     const row = el('div', { class: 'wb-bgrow' });
     for (const [id, label, icon] of styles) {
@@ -1689,8 +1750,8 @@ export class UI {
         current: ed.doc.backgroundColor,
         cols: 6,
         allowAlpha: false,
-        onPick: (c) => { ed.doc.backgroundColor = c; ed.invalidate(); },
-        onLive: (c) => { ed.doc.backgroundColor = c; ed.invalidate(); },
+        onPick: applyColor,
+        onLive: applyColor,
       }),
     );
     this.openFlyout(anchor, content, { title: '画布背景' });
@@ -1747,9 +1808,9 @@ export class UI {
     const content = el('div', { class: 'wb-flyout-body' },
       el('div', { class: 'wb-flyout-label', text: '工具栏位置' }), locRow,
       el('div', { class: 'wb-flyout-label', text: '新建 / 打开白板时的默认比例' }), defaultRow,
-      el('div', { class: 'wb-flyout-label', text: '自动保存 · 停手一会儿就写盘' }), autoRow,
-      el('p', { class: 'wb-hint', text: '计时从最后一次改动算起：连续画的时候不会反复写盘，停手满这段时间才保存；'
-        + `如果一直不停手，最多 ${AUTO_SAVE_MAX_MINUTES} 分钟也会保存一次。`
+      el('div', { class: 'wb-flyout-label', text: '自动保存 · 不再操作一段时间后写盘' }), autoRow,
+      el('p', { class: 'wb-hint', text: '计时从最后一次操作算起：画、点、按键、滚动都会重新计时，'
+        + '完全没有操作满这段时间才保存；连续操作时不会写盘。'
         + '只对已经保存过文件的白板生效，新白板先按 Ctrl+S 存一次；正在输入文字时不会打断你。设置会记住。' }),
       el('div', { class: 'wb-flyout-label', text: '绘制' }),
       el('div', { class: 'wb-row' },
@@ -1913,7 +1974,7 @@ export class UI {
     list.append(
       this.fileRow(dlg, { title: 'PNG 图片', desc: '导出当前画纸为 PNG · 2 倍分辨率', action: () => app.exportPng() }),
       this.fileRow(dlg, { title: 'PDF 文档', desc: `导出全部 ${ed.pageCount} 张画纸为一个 PDF`, action: () => app.exportPdf() }),
-      this.fileRow(dlg, { title: 'Zip · HTML + JSON', desc: '导出白板数据与资源，便于二次处理', action: () => app.exportZip() }),
+      this.fileRow(dlg, { title: 'ZIP · JSON 与资源', desc: '导出白板数据与资源，便于二次处理', action: () => app.exportZip() }),
       this.fileRow(dlg, { title: '另存为 .note', desc: '保存成一个新的 .note 文件，不动原文件', action: () => app.saveAs() }),
       this.fileRow(dlg, { title: '一键压缩 .note', desc: '删除文件里没有任何对象引用的图片等资源，缩小文件体积', action: () => app.compactCurrentNote() }),
     );
@@ -1927,11 +1988,30 @@ export class UI {
     setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 320); }, ms);
   }
 
-  progress(message) {
+  /**
+   * The small pill at the top of the window.
+   *
+   * With a fraction 0..1 it also grows a progress bar; with only a message it
+   * stays the plain pill every other command has always used.
+   */
+  progress(message, ratio = null) {
     let host = $('.wb-progress');
-    if (!host) { host = el('div', { class: 'wb-progress' }); document.body.append(host); }
-    host.textContent = message || '';
-    host.classList.toggle('hidden', !message);
+    if (!host) { host = el('div', { class: 'wb-progress hidden' }); document.body.append(host); }
+    if (!message) {
+      host.replaceChildren();
+      host.classList.add('hidden');
+      host.dataset.ratio = '';
+      return;
+    }
+    const fraction = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : null;
+    host.replaceChildren(
+      el('span', { class: 'wb-progress-text', text: message }),
+      fraction == null ? null : el('div', { class: 'wb-progress-track', role: 'progressbar',
+        'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(fraction * 100)) },
+        el('div', { class: 'wb-progress-fill', style: { width: `${Math.round(fraction * 100)}%` } })),
+    );
+    if (fraction != null) host.dataset.ratio = fraction.toFixed(3); else host.dataset.ratio = '';
+    host.classList.remove('hidden');
   }
 
   showShortcuts() {

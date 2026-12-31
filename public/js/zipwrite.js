@@ -21,6 +21,7 @@ const CEN_SIG = 0x02014b50;
 const EOCD_SIG = 0x06054b50;
 const DOS_TIME = 0;
 const DOS_DATE = 0x21; // 1980-01-01
+const encoder = new TextEncoder();
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -44,14 +45,13 @@ export class ZipWriter {
     this.stream = stream;
     this.offset = 0;
     this.central = [];
-    this.pending = [];
-    this.failed = null;
   }
 
-  #write(bytes) {
-    this.offset += bytes.length;
-    if (this.offset > 0xffffffff) throw new Error('白板超过 4 GB，无法写回单个 .note');
-    this.pending.push(this.stream.write(bytes).catch((err) => { this.failed = this.failed || err; }));
+  async #write(data) {
+    const length = data instanceof Blob ? data.size : data.length;
+    if (this.offset + length >= 0xffffffff) throw new Error('白板超过普通 ZIP 的容量上限');
+    await this.stream.write(data);
+    this.offset += length;
   }
 
   /** Add an entry from memory, compressing it when that actually helps. */
@@ -60,21 +60,30 @@ export class ZipWriter {
     let method = 0;
     let payload = raw;
     if (compress && raw.length > 128) {
-      const { deflateSync } = await loadFflate();
-      const deflated = deflateSync(raw, { level: 6 });
+      const { deflate, deflateSync } = await loadFflate();
+      const deflated = raw.length >= 256 * 1024 && typeof Worker === 'function' && deflate
+        ? await new Promise((resolve, reject) => {
+          deflate(raw, { level: 6 }, (err, data) => err ? reject(err) : resolve(data));
+        })
+        : deflateSync(raw, { level: 6 });
       if (deflated.length < raw.length) { method = 8; payload = deflated; }
     }
-    this.#emit(name, method, crc32(raw), payload, raw.length);
+    await this.#emit(name, method, crc32(raw), payload, raw.length);
   }
 
   /** Copy an entry that this save did not change, byte for byte. */
   addRaw(name, { method, crc, usize, data }) {
-    this.#emit(name, method, crc, data, usize);
+    return this.#emit(name, method, crc, data, usize);
   }
 
-  #emit(name, method, crc, payload, usize) {
-    const nameBuf = new TextEncoder().encode(name);
-    const head = new Uint8Array(30);
+  async #emit(name, method, crc, payload, usize) {
+    const nameBuf = encoder.encode(name);
+    const csize = payload instanceof Blob ? payload.size : payload.length;
+    if (nameBuf.length > 0xffff || this.central.length >= 0xfffe || usize >= 0xffffffff
+      || this.offset + 30 + nameBuf.length + csize >= 0xffffffff) {
+      throw new Error('条目超过普通 ZIP 的容量上限');
+    }
+    const head = new Uint8Array(30 + nameBuf.length);
     const dv = new DataView(head.buffer);
     dv.setUint32(0, LOC_SIG, true);
     dv.setUint16(4, 20, true);        // version needed
@@ -83,24 +92,25 @@ export class ZipWriter {
     dv.setUint16(10, DOS_TIME, true);
     dv.setUint16(12, DOS_DATE, true);
     dv.setUint32(14, crc, true);
-    dv.setUint32(18, payload.length, true);
+    dv.setUint32(18, csize, true);
     dv.setUint32(22, usize, true);
     dv.setUint16(26, nameBuf.length, true);
     dv.setUint16(28, 0, true);
-    this.central.push({ nameBuf, method, crc, csize: payload.length, usize, offset: this.offset });
-    this.#write(head);
-    this.#write(nameBuf);
-    this.#write(payload);
-    return this;
+    head.set(nameBuf, 30);
+    this.central.push({ nameBuf, method, crc, csize, usize, offset: this.offset });
+    await this.#write(head);
+    if (csize) await this.#write(payload);
   }
 
   /** Write the central directory and the end-of-central-directory record. */
   async finish() {
     const dirStart = this.offset;
-    let dirSize = 0;
+    const dirSize = this.central.reduce((size, entry) => size + 46 + entry.nameBuf.length, 0);
+    if (dirStart + dirSize + 22 >= 0xffffffff) throw new Error('白板超过普通 ZIP 的容量上限');
+    const directory = new Uint8Array(dirSize + 22);
+    let offset = 0;
     for (const e of this.central) {
-      const h = new Uint8Array(46);
-      const dv = new DataView(h.buffer);
+      const dv = new DataView(directory.buffer, offset, 46);
       dv.setUint32(0, CEN_SIG, true);
       dv.setUint16(4, 20, true);
       dv.setUint16(6, 20, true);
@@ -113,20 +123,16 @@ export class ZipWriter {
       dv.setUint32(24, e.usize, true);
       dv.setUint16(28, e.nameBuf.length, true);
       dv.setUint32(42, e.offset, true);
-      this.#write(h);
-      this.#write(e.nameBuf);
-      dirSize += h.length + e.nameBuf.length;
+      directory.set(e.nameBuf, offset + 46);
+      offset += 46 + e.nameBuf.length;
     }
-    const eocd = new Uint8Array(22);
-    const dv = new DataView(eocd.buffer);
+    const dv = new DataView(directory.buffer, dirSize, 22);
     dv.setUint32(0, EOCD_SIG, true);
     dv.setUint16(8, this.central.length, true);
     dv.setUint16(10, this.central.length, true);
     dv.setUint32(12, dirSize, true);
     dv.setUint32(16, dirStart, true);
-    this.#write(eocd);
-    await Promise.all(this.pending);
-    if (this.failed) throw this.failed;
+    await this.#write(directory);
     await this.stream.close();
     return this.offset;
   }

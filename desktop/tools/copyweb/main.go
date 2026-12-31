@@ -36,21 +36,73 @@ func main() {
 		fmt.Fprintln(os.Stderr, "用法：copyweb -src <public> -dst <web>")
 		os.Exit(2)
 	}
+	source, err := filepath.EvalSymlinks(*src)
+	if err != nil {
+		fail(err)
+	}
+	source, err = filepath.Abs(source)
+	if err != nil {
+		fail(err)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		fail(err)
+	}
+	if !info.IsDir() {
+		fail(fmt.Errorf("源路径不是目录：%s", source))
+	}
+	target, err := filepath.Abs(*dst)
+	if err != nil {
+		fail(err)
+	}
+	if filepath.Dir(target) == target {
+		fail(fmt.Errorf("目标不能是文件系统根目录：%s", target))
+	}
+	resolvedTarget, err := resolveTarget(target)
+	if err != nil {
+		fail(err)
+	}
+	if filepath.Dir(resolvedTarget) == resolvedTarget || overlaps(source, resolvedTarget) {
+		fail(fmt.Errorf("源目录与目标目录不能重叠：%s 与 %s", source, resolvedTarget))
+	}
 
 	// Replace the destination wholesale: files deleted from the web client must
 	// disappear from the binary too, otherwise a stale bundle would still load.
-	if err := os.RemoveAll(*dst); err != nil {
+	if err := os.RemoveAll(target); err != nil {
 		fail(err)
 	}
-	if err := os.MkdirAll(*dst, 0o755); err != nil {
+	if err := os.MkdirAll(target, 0o755); err != nil {
 		fail(err)
 	}
 
-	plain, compressed, err := copyTree(*src, *dst, "")
+	plain, compressed, err := copyTree(source, target, "")
 	if err != nil {
 		fail(err)
 	}
 	fmt.Printf("已同步 %d 个文件（其中 %d 个压缩存放）：%s → %s\n", plain+compressed, compressed, *src, *dst)
+}
+
+func resolveTarget(target string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(target)
+	if err == nil {
+		return resolved, nil
+	}
+	if !os.IsNotExist(err) || filepath.Dir(target) == target {
+		return "", err
+	}
+	parent, err := resolveTarget(filepath.Dir(target))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(target)), nil
+}
+
+func overlaps(a, b string) bool {
+	within := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return within(a, b) || within(b, a)
 }
 
 func fail(err error) {

@@ -15,8 +15,62 @@
 const DB_NAME = 'whitesoft';
 const STORE = 'file-handles';
 
+function desktopFilePickerAvailable() {
+  return typeof window !== 'undefined' && window.whitesoftDesktop &&
+    typeof window.whitesoftPickFile === 'function' && window.chrome?.webview;
+}
+
 export function handlesSupported() {
-  return typeof window !== 'undefined' && typeof window.showOpenFilePicker === 'function';
+  return typeof window !== 'undefined' &&
+    (typeof window.showOpenFilePicker === 'function' || Boolean(desktopFilePickerAvailable()));
+}
+
+// undefined lets the caller use its browser picker. null means the user cancelled.
+export function pickDesktopFile(mode, suggested = '') {
+  const webview = desktopFilePickerAvailable();
+  if (!webview) return undefined;
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    let timer;
+    let received = false;
+    const cleanup = () => {
+      webview.removeEventListener('message', onMessage);
+      window.removeEventListener('whitesoft-file-picker-result', onResult);
+      clearTimeout(timer);
+    };
+    const onMessage = (event) => {
+      if (event.data?.whiteSoftFilePicker !== id) return;
+      received = true;
+      cleanup();
+      const handle = event.additionalObjects?.[0];
+      if (handle?.kind === 'file') resolve(handle);
+      else reject(new Error('WebView2 未返回文件句柄'));
+    };
+    const onResult = ({ detail }) => {
+      if (detail?.id !== id || received) return;
+      const { status, error } = detail;
+      if (status === 'posted') {
+        timer = setTimeout(() => {
+          cleanup();
+          reject(new Error('接收 Windows 文件句柄超时'));
+        }, 10000);
+      } else {
+        cleanup();
+        if (error) reject(new Error(error));
+        else resolve(status === 'cancelled' ? null : undefined);
+      }
+    };
+    webview.addEventListener('message', onMessage);
+    window.addEventListener('whitesoft-file-picker-result', onResult);
+    window.whitesoftPickFile(id, mode, suggested).then((started) => {
+      if (started) return;
+      cleanup();
+      resolve(null);
+    }, (error) => {
+      cleanup();
+      reject(new Error(typeof error === 'string' ? error : error?.message || 'Windows 文件对话框失败'));
+    });
+  });
 }
 
 function openDB() {

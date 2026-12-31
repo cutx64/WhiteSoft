@@ -2673,7 +2673,7 @@ private:
         client_dll.detach();
       }
     }
-    return ERROR_SUCCESS;
+    return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
   }
 
   HRESULT
@@ -2866,7 +2866,10 @@ public:
     return E_NOINTERFACE;
   }
   HRESULT STDMETHODCALLTYPE Invoke(HRESULT res, ICoreWebView2Environment *env) {
-    if (SUCCEEDED(res)) {
+    if (!m_cb) {
+      return S_OK;
+    }
+    if (SUCCEEDED(res) && env) {
       res = env->CreateCoreWebView2Controller(m_window, this);
       if (SUCCEEDED(res)) {
         return S_OK;
@@ -2877,32 +2880,46 @@ public:
   }
   HRESULT STDMETHODCALLTYPE Invoke(HRESULT res,
                                    ICoreWebView2Controller *controller) {
-    if (FAILED(res)) {
+    if (!m_cb) {
+      if (controller) {
+        controller->Close();
+      }
+      return S_OK;
+    }
+    if (FAILED(res) || !controller) {
       // See try_create_environment() regarding
       // HRESULT_FROM_WIN32(ERROR_INVALID_STATE).
       // The result is E_ABORT if the parent window has been destroyed already.
       switch (res) {
       case HRESULT_FROM_WIN32(ERROR_INVALID_STATE):
       case E_ABORT:
+        m_cb(nullptr, nullptr);
         return S_OK;
       }
       try_create_environment();
       return S_OK;
     }
 
-    ICoreWebView2 *webview;
+    ICoreWebView2 *webview = nullptr;
     ::EventRegistrationToken token;
-    controller->get_CoreWebView2(&webview);
+    if (FAILED(controller->get_CoreWebView2(&webview)) || !webview) {
+      controller->Close();
+      m_cb(nullptr, nullptr);
+      return S_OK;
+    }
     webview->add_WebMessageReceived(this, &token);
     webview->add_PermissionRequested(this, &token);
 
     m_cb(controller, webview);
+    webview->Release();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Invoke(
       ICoreWebView2 *sender, ICoreWebView2WebMessageReceivedEventArgs *args) {
-    LPWSTR message;
-    args->TryGetWebMessageAsString(&message);
+    LPWSTR message = nullptr;
+    if (!m_msgCb || FAILED(args->TryGetWebMessageAsString(&message)) || !message) {
+      return S_OK;
+    }
     m_msgCb(narrow_string(message));
     sender->PostWebMessageAsString(message);
 
@@ -2944,6 +2961,15 @@ public:
     m_attempt_handler = attempt_handler;
   }
 
+  // The runtime can complete an asynchronous request after the caller times
+  // out. Drop callbacks that refer to the expired initialization stack.
+  void finish_creation() noexcept {
+    m_cb = nullptr;
+    m_attempt_handler = nullptr;
+  }
+
+  void finish_messages() noexcept { m_msgCb = nullptr; }
+
   // Retry creating a WebView2 environment.
   // The initiating logic for creating the environment is defined by the
   // caller of set_attempt_handler().
@@ -2961,6 +2987,7 @@ public:
       // Not entirely sure if this error code only applies to
       // CreateCoreWebView2Controller so we check here as well.
       if (res == HRESULT_FROM_WIN32(ERROR_INVALID_STATE)) {
+        m_cb(nullptr, nullptr);
         return;
       }
       try_create_environment();
@@ -3197,6 +3224,7 @@ public:
 
   virtual ~win32_edge_engine() {
     if (m_com_handler) {
+      m_com_handler->finish_messages();
       m_com_handler->Release();
       m_com_handler = nullptr;
     }
@@ -3205,6 +3233,7 @@ public:
       m_webview = nullptr;
     }
     if (m_controller) {
+      m_controller->Close();
       m_controller->Release();
       m_controller = nullptr;
     }
@@ -3331,33 +3360,50 @@ public:
 
 private:
   bool embed(HWND wnd, bool debug, msg_cb_t cb) {
-    std::atomic_flag flag = ATOMIC_FLAG_INIT;
-    flag.test_and_set();
-
-    wchar_t currentExePath[MAX_PATH];
-    GetModuleFileNameW(nullptr, currentExePath, MAX_PATH);
-    wchar_t *currentExeName = PathFindFileNameW(currentExePath);
-
-    wchar_t dataPath[MAX_PATH];
-    if (!SUCCEEDED(
-            SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, dataPath))) {
+    if (!wnd) {
       return false;
     }
-    wchar_t userDataFolder[MAX_PATH];
-    PathCombineW(userDataFolder, dataPath, currentExeName);
+    std::atomic<bool> pending{true};
+
+    std::wstring configuredFolder;
+    const auto folderSize = GetEnvironmentVariableW(
+        L"WEBVIEW2_USER_DATA_FOLDER", nullptr, 0);
+    if (folderSize) {
+      configuredFolder.resize(folderSize);
+      const auto written = GetEnvironmentVariableW(
+          L"WEBVIEW2_USER_DATA_FOLDER", &configuredFolder[0], folderSize);
+      if (!written || written >= folderSize) {
+        return false;
+      }
+      configuredFolder.resize(written);
+    }
+
+    wchar_t defaultFolder[MAX_PATH]{};
+    if (configuredFolder.empty()) {
+      wchar_t currentExePath[MAX_PATH];
+      const auto exeSize = GetModuleFileNameW(nullptr, currentExePath, MAX_PATH);
+      wchar_t dataPath[MAX_PATH];
+      if (!exeSize || exeSize >= MAX_PATH || FAILED(SHGetFolderPathW(
+              nullptr, CSIDL_APPDATA, nullptr, 0, dataPath)) ||
+          !PathCombineW(defaultFolder, dataPath, PathFindFileNameW(currentExePath))) {
+        return false;
+      }
+    }
+    const wchar_t *userDataFolder =
+        configuredFolder.empty() ? defaultFolder : configuredFolder.c_str();
 
     m_com_handler = new webview2_com_handler(
         wnd, cb,
         [&](ICoreWebView2Controller *controller, ICoreWebView2 *webview) {
           if (!controller || !webview) {
-            flag.clear();
+            pending.store(false);
             return;
           }
           controller->AddRef();
           webview->AddRef();
           m_controller = controller;
           m_webview = webview;
-          flag.clear();
+          pending.store(false);
         });
 
     m_com_handler->set_attempt_handler([&] {
@@ -3366,18 +3412,30 @@ private:
     });
     m_com_handler->try_create_environment();
 
-    // Pump the message loop until WebView2 has finished initialization.
-    bool got_quit_msg = false;
+    // Some runtime failures never post a completion message. Keep pumping
+    // during startup, with a deadline so the shell can retry another profile.
+    const auto deadline = GetTickCount64() + 5000;
+    bool quit = false;
     MSG msg;
-    while (flag.test_and_set() && GetMessageW(&msg, nullptr, 0, 0) >= 0) {
+    while (pending.load() && GetTickCount64() < deadline) {
+      if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        const auto now = GetTickCount64();
+        if (pending.load() && now < deadline &&
+            MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(deadline - now),
+                                        QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) {
+          break;
+        }
+        continue;
+      }
       if (msg.message == WM_QUIT) {
-        got_quit_msg = true;
+        quit = true;
         break;
       }
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
     }
-    if (got_quit_msg) {
+    m_com_handler->finish_creation();
+    if (quit) {
       return false;
     }
     if (!m_controller || !m_webview) {
@@ -3390,9 +3448,11 @@ private:
     }
     res = settings->put_AreDevToolsEnabled(debug ? TRUE : FALSE);
     if (res != S_OK) {
+      settings->Release();
       return false;
     }
     res = settings->put_IsStatusBarEnabled(FALSE);
+    settings->Release();
     if (res != S_OK) {
       return false;
     }

@@ -85,7 +85,7 @@ export class AnnotLayer {
     if (ed.locked === locked) return;
     ed.locked = locked;
     if (locked) {
-      ed.currentTool?.cancel?.(ed);
+      ed.cancelGesture();
       ed.setTool('select');
     }
   }
@@ -95,12 +95,11 @@ export class AnnotLayer {
     const ed = rec.ed;
     // Check the parent as well: the child may not have received its next frame.
     if (this.editor.blockedByLock() || ed.blockedByLock()) return;
-    const label = redo ? ed.history.redo() : ed.history.undo();
-    if (!label) return;
-    ed.invalidate();
-    // Invalidate the parent's cached annotation and mark the document dirty,
-    // just like drawing a new stroke inside it.
-    ed.onContentChange?.();
+    ed.commitInlineEditor();
+    // Editor's history callback refreshes resources and notifies the parent
+    // of successful undo/redo; do not invalidate or mark dirty twice.
+    if (redo) ed.history.redo();
+    else ed.history.undo();
   }
 
   /** Zoom one note's board around its middle; Ctrl+= / Ctrl+- while typing in it. */
@@ -141,13 +140,24 @@ export class AnnotLayer {
       if (rec) this.#place(rec, e);
       else this.#open(e);
     }
-    for (const [e, rec] of [...this.panels]) {
-      if (!seen.has(e) || !page.elements.includes(e)) this.#close(e, rec);
+    for (const [e, rec] of this.panels) {
+      if (!seen.has(e)) this.#close(e, rec);
     }
   }
 
   destroy() {
     for (const [e, rec] of [...this.panels]) this.#close(e, rec);
+  }
+
+  commitEditors() {
+    for (const { ed } of this.panels.values()) {
+      if (ed.mode !== 'idle') ed.cancelGesture();
+      ed.commitInlineEditor();
+    }
+  }
+
+  hasActiveGesture() {
+    return [...this.panels.values()].some(({ ed }) => ed.mode !== 'idle');
   }
 
   #open(e) {
@@ -163,12 +173,12 @@ export class AnnotLayer {
     ed.history = new History();
     ed.setDocument(annotBoardDoc(e), { resources: this.editor.resources, history: ed.history });
     ed.onLockedAction = () => this.editor.onLockedAction?.();
+    ed.onResourceError = (err) => this.app.editor.onResourceError?.(err);
 
-    const rec = { element: e, body, canvas, tools, ed, buttons: new Map(), width: null, bar: null };
+    const rec = { element: e, body, canvas, tools, ed, buttons: new Map(), bar: null };
     this.panels.set(e, rec);
     this.#place(rec, e);
     this.#buildTools(rec);
-    this.#fitCamera(rec);
 
     // The note's board is a board: selecting something in it brings up the same
     // action bar the board behind has, bound to this editor — so a text box in
@@ -213,15 +223,25 @@ export class AnnotLayer {
     const z = ed.camera.zoom;
     const x = Math.round((rect.x - ed.camera.x) * z);
     const y = Math.round((rect.y - ed.camera.y) * z);
-    const w = Math.max(40, Math.round(rect.w * z));
-    const h = Math.max(30, Math.round(rect.h * z));
+    const w = Math.max(1, Math.round(rect.w * z));
+    const h = Math.max(1, Math.round(rect.h * z));
     const st = rec.body.style;
-    const size = `${x},${y},${w},${h}`;
-    if (rec.size !== size) {
-      rec.size = size;
-      st.left = `${x}px`; st.top = `${y}px`; st.width = `${w}px`; st.height = `${h}px`;
+    if (rec.x !== x || rec.y !== y) {
+      rec.x = x;
+      rec.y = y;
+      st.left = `${x}px`;
+      st.top = `${y}px`;
+      rec.ed.forgetCanvasPosition();
+    }
+    if (rec.w !== w || rec.h !== h) {
+      const ratio = rec.w ? w / rec.w : null;
+      rec.w = w;
+      rec.h = h;
+      st.width = `${w}px`;
+      st.height = `${h}px`;
       rec.ed.resize();
-      this.#fitCamera(rec);
+      if (ratio == null) this.#fitCamera(rec);
+      else rec.ed.camera.zoom *= ratio;
     }
     this.#syncPanelLock(rec);
   }

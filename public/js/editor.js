@@ -9,13 +9,13 @@ import {
   STICKY_RADIUS, annotToggleRect, annotHeaderHeight, annotBoardDoc, annotBoardRect,
   annotOpenHeight, ANNOT_PAGE_W, ANNOT_PAGE_H,
 } from './elements.js';
-import { SceneRenderer, screenToWorld, worldToScreen } from './render.js';
+import { SceneRenderer, screenToWorld, worldToScreen, elementPaintBounds } from './render.js';
 import { History } from './history.js';
-import { ResourceStore } from './resources.js';
+import { ResourceStore, pageImageNames } from './resources.js';
 import { PdfManager } from './pdfmanager.js';
 import { createDocument, createPage } from './document.js';
 import { TOOLS } from './tools.js';
-import { setRasterHandler } from './mathtext.js';
+import { subscribeRasters } from './mathtext.js';
 
 export const MIN_ZOOM = 0.05;
 export const MAX_ZOOM = 32;
@@ -42,11 +42,11 @@ export class Editor {
     // LaTeX bitmaps arrive asynchronously, MathJax typesets synchronously
     // while the SVG decode does not, so a late one must repaint the cached
     // layer — the same path a late image takes.
-    setRasterHandler(() => this.#scheduleSoftInvalidate());
+    this._unsubscribeRasters = subscribeRasters(() => this.#scheduleSoftInvalidate());
     // Any undo/redo, or a new entry, must repaint straight away: the history
     // closures mutate the page directly, so nothing else would invalidate the
     // render cache and the change would only appear on the next interaction.
-    this.history.onChange = () => { this.invalidate(); this.onSelectionChange?.(); this.onChange?.(); };
+    this.history.onChange = (action) => this.#historyChanged(action);
     this.doc = createDocument();
     this.pageIndex = 0;
     // One camera for the whole document: the zoom is global, so changing it on
@@ -57,6 +57,7 @@ export class Editor {
 
     this.tool = 'pen';
     this.prevTool = 'pen';
+    this.tools = Object.fromEntries(Object.entries(TOOLS).map(([name, tool]) => [name, { ...tool }]));
     this.shapeKind = T.RECT;
     /** Which curve family the 'curve' shape kind draws, see curvePointsFor. */
     this.shapeCurve = 'parabola';
@@ -92,9 +93,7 @@ export class Editor {
     this.dpr = window.devicePixelRatio || 1;
     this._renderScheduled = false;
     this._pdfKey = null;
-    this._loadingPdf = false;
-    this._loadingSince = 0;
-    this._pdfSwapping = false;
+    this._pdfRequest = null;
     this.pointers = new Map();
     this.mode = 'idle';             // idle | draw | pan | pinch | handle
     /**
@@ -117,8 +116,17 @@ export class Editor {
 
     this.#bindEvents();
     this.resize();
-    this._onScroll = () => this.refreshCanvasRect();
+    this._onScroll = () => this.forgetCanvasPosition();
+    this._onWindowPointerUp = (event) => {
+      if (event.target !== this.canvas) this.#onPointerUp(event);
+    };
+    this._onWindowBlur = () => {
+      if (this.spaceDown) { this.spaceDown = false; this.refreshCursor(); }
+      if (this.pointers.size) this.cancelGesture();
+    };
     window.addEventListener('scroll', this._onScroll, true);
+    window.addEventListener('pointerup', this._onWindowPointerUp, true);
+    window.addEventListener('blur', this._onWindowBlur);
   }
 
   /**
@@ -129,7 +137,13 @@ export class Editor {
    * would outlive its canvas.
    */
   destroy() {
+    this._destroyed = true;
+    this._unsubscribeRasters();
+    this.cancelGesture();
+    clearTimeout(this._settleTimer);
     window.removeEventListener('scroll', this._onScroll, true);
+    window.removeEventListener('pointerup', this._onWindowPointerUp, true);
+    window.removeEventListener('blur', this._onWindowBlur);
     if (this._frame) cancelAnimationFrame(this._frame);
     this._frame = null;
     this.onChange = null;
@@ -158,13 +172,15 @@ export class Editor {
    * plain "open a file and forget the last one" flow wants.
    */
   setDocument(doc, { keepView = false, resources = null, history = null } = {}) {
+    this.cancelGesture();
     this.doc = doc;
     if (resources) this.resources = resources;
     if (history) {
       this.history = history;
-      this.history.onChange = () => { this.invalidate(); this.onSelectionChange?.(); this.onChange?.(); };
+      this.history.onChange = (action) => this.#historyChanged(action);
     }
     this.pageIndex = clamp(doc.currentPage || 0, 0, doc.pages.length - 1);
+    this._visitedPage = this.page;
     this.selection.clear();
     // A tab that hands in its own history keeps it; a fresh one just got an
     // empty stack anyway.
@@ -177,9 +193,7 @@ export class Editor {
     // something, as `Shift+N` on a PDF-backed board does.
     this._pdfPages = null;
     this._pdfKey = null;
-    this._loadingPdf = false;
-    this._loadingSince = 0;
-    this._pdfKeyPending = null;
+    this._pdfRequest = null;
     // Whatever the renderer cached belongs to the document that was just closed.
     this.renderer?.invalidate?.();
     if (keepView) {
@@ -225,13 +239,20 @@ export class Editor {
   loadPageResources() {
     // Several images can land in the same frame; coalesce them into a single
     // cache rebuild instead of one per image.
-    const scheduleInvalidate = () => this.#scheduleSoftInvalidate();
-    if (this.resources.onLoad == null) this.resources.onLoad = scheduleInvalidate;
     const page = this.page;
-    if (!page || !page.elements) return;
-    const missing = page.elements.some((e) => e.type === T.IMAGE && e.fileName && !this.resources.has(e.fileName));
-    if (!missing) return;
-    this.resources.loadForPage(page).then(scheduleInvalidate).catch(() => {});
+    const resources = this.resources;
+    if (!resources.onLoad) resources.onLoad = () => {
+      if (this.resources === resources) this.#scheduleSoftInvalidate();
+    };
+    if (this._pageImageOwner !== page) this._pageImages = null;
+    this._pageImageOwner = page;
+    const request = resources.loadForPage(page);
+    this._pageImageRequest = request;
+    request.then((images) => {
+      if (this._pageImageRequest !== request) return;
+      this._pageImages = images;
+      if (images.size) this.#scheduleSoftInvalidate();
+    }).catch(console.warn);
   }
 
   /**
@@ -252,7 +273,7 @@ export class Editor {
   }
 
   requestRender() {
-    if (this._renderScheduled) return;
+    if (this._destroyed || this._renderScheduled) return;
     this._renderScheduled = true;
     this._frame = requestAnimationFrame(() => {
       this._frame = null;
@@ -281,6 +302,26 @@ export class Editor {
     this.requestRender();
   }
 
+  #historyChanged(action) {
+    this.invalidate();
+    if (action === 'undo' || action === 'redo') {
+      this.loadPageResources();
+      this.onContentChange?.();
+    }
+    this.onSelectionChange?.();
+    this.onChange?.();
+  }
+
+  recordPageChange(page, label, undo, redo) {
+    const onPage = (apply) => () => {
+      const index = this.doc.pages.indexOf(page);
+      if (index < 0) return;
+      this.gotoPage(index);
+      apply();
+    };
+    this.history.push(label, onPage(undo), onPage(redo));
+  }
+
   /**
    * Run `fn` with `region` standing in for the area this operation changes.
    *
@@ -302,10 +343,10 @@ export class Editor {
       view: this.view,
       dpr: this.dpr,
       version: this.version,
-      images: this.resources.images,
+      images: { get: (name) => this.resources.get(name) || this._pageImages?.get(name) },
       backgroundColor: argbToRgba(this.doc.backgroundColor || '#FFFFFFFF'),
       background: { ...this.background, _zoom: this.camera.zoom },
-      pdfPages: this._pdfPages || this.page.pdfPages.map((p) => ({ ...p })),
+      pdfPages: this._pdfPages || this.page.pdfPages,
       // While a gesture is running the renderer blits a slightly stale raster
       // instead of rebuilding it, and rebuilds once everything settles.
       interacting: this.mode !== 'idle' || (performance.now() - (this._lastCameraChange || 0) < 120),
@@ -331,61 +372,63 @@ export class Editor {
     // has to be requested again once the gesture is over.  A rebuild it wanted
     // while nothing was in flight has already happened, which keeps this from
     // turning into a loop.
-    if (this.renderer.needsRebuild && !s.interacting) this.requestRender();
+    if (this.renderer.needsRebuild && !s.interacting && !this.renderer.lastStats.direct) this.requestRender();
   }
 
   /* ---------------------------------------------------------------- *
    * PDF backdrop
    * ---------------------------------------------------------------- */
   syncPdf() {
-    // The backdrop is being swapped for another document: starting a raster
-    // against the document that is on its way out is what left the layer blank,
-    // because a render on a destroyed document never settles and the "loading"
-    // flag then blocked every later attempt.
-    if (this._pdfSwapping) return;
-    // A raster that never comes back would hold that flag forever, so it is
-    // dropped once it is clearly not coming.
-    if (this._loadingPdf && this._loadingSince && performance.now() - this._loadingSince > 5000) {
-      this._loadingPdf = false;
-      this._pdfKey = null;
+    const page = this.page;
+    const frames = page.pdfPages;
+    const pdf = this.pdf;
+    if (!frames?.length || !pdf.isOpen) return;
+    if (this._pdfRequest) return;
+    const scale = this.camera.zoom * this.dpr;
+    const { x, y, zoom } = this.camera;
+    const { w, h } = this.view;
+    let viewport = this._pdfViewport;
+    if (viewport?.pdf !== pdf || viewport.frames !== frames || viewport.x !== x || viewport.y !== y
+      || viewport.zoom !== zoom || viewport.scale !== scale || viewport.w !== w || viewport.h !== h) {
+      const view = new Rect(x, y, w / zoom, h / zoom);
+      viewport = { pdf, frames, x, y, zoom, scale, w, h, ...pdf.viewportPlan(frames, view, scale) };
+      this._pdfViewport = viewport;
     }
-    const pages = this.page.pdfPages;
-    if (!pages || !pages.length || !this.pdf.isOpen) { this._pdfPages = null; return; }
-    // Whole-octave buckets: re-rasterising a PDF page is expensive, so only do
-    // it when the zoom has changed by a factor of two.
-    const key = pages.map((p) => p.pageNumber).join(',') + '@' + Math.round(Math.log2(Math.max(this.camera.zoom * this.dpr, 0.01)));
-    if (this._pdfKey === key) return;
-    if (this._loadingPdf) { this._pdfKeyPending = key; return; }
-    this._loadingPdf = true;
-    this._loadingSince = performance.now();
-    // Rasterising is asynchronous: if the user switches board in the meantime,
-    // this result belongs to a document that is gone and must never be painted
-    // onto the new one.
-    const owner = this.doc;
-    const previous = this._pdfPages;
-    this.#checkBlankBackdrop();
-    this.pdf.bitmapsFor(pages, this.camera.zoom, this.dpr)
+    const { plans, key } = viewport;
+    if (this._pdfKey === key) {
+      this._pdfDeferredForInk = false;
+      return;
+    }
+    const now = performance.now();
+    const inking = this.mode === 'draw' && (this.tool === 'pen' || this.tool === 'highlighter');
+    const inkSettling = now - (this._lastInkFinish ?? -Infinity) < 120;
+    if ((inking || inkSettling) && this._pdfPages?.some((frame) => frame.bitmap)) {
+      this._pdfDeferredForInk = true;
+      if (!inking && !this._settleTimer) this.#scheduleSettleRender();
+      return;
+    }
+    // Show the first detailed view promptly and reuse it during follow-up motion.
+    const changingCamera = now - (this._lastCameraChange ?? -Infinity) < 120;
+    if (changingCamera && plans.some((plan) => plan.detail) && this._pdfPages?.some((frame) => frame.detail)) return;
+    this._pdfDeferredForInk = false;
+    const request = { page };
+    this._pdfRequest = request;
+    const stillCurrent = () => this._pdfRequest === request && this.page === page
+      && page.pdfPages === frames && this.pdf === pdf;
+    pdf.bitmapsForViewport(plans, this._pdfPages, stillCurrent)
       .then((list) => {
-        if (this.doc !== owner) return;
-        // A failed raster must not blank the page: keep showing the last good
-        // picture of that frame until a new one arrives.
-        this._pdfPages = list.map((f, i) => (f.bitmap ? f : { ...f, bitmap: previous?.[i]?.bitmap || null }));
+        if (!stillCurrent()) return;
+        this._pdfPages = list;
         this._pdfKey = key;
-        this._loadingPdf = false;
-        // A sharper PDF bitmap means the cached layer is stale; rebuild when
-        // the user pauses, not in the middle of a zoom gesture.
         this.renderer.markStale();
-        this.requestRender();
-        if (this._pdfKeyPending && this._pdfKeyPending !== key) {
-          const next = this._pdfKeyPending;
-          this._pdfKeyPending = null;
-          this._pdfKey = next;
-          this.syncPdf();
-        } else {
-          this._pdfKeyPending = null;
-        }
+        this.#checkBlankBackdrop(page, frames, pdf, list).catch(console.warn);
       })
-      .catch((err) => { console.warn(err); this._loadingPdf = false; });
+      .catch((error) => { if (stillCurrent()) this._pdfKey = key; console.warn(error); })
+      .finally(() => {
+        if (this._pdfRequest !== request) return;
+        this._pdfRequest = null;
+        this.requestRender();
+      });
   }
 
   /* ---------------------------------------------------------------- *
@@ -407,7 +450,6 @@ export class Editor {
     this.camera.y = w.y - sy / newZoom;
     this._lastCameraChange = performance.now();
     this.onCameraChange?.();
-    this.onChange?.();
     this.requestRender();
     this.#scheduleSettleRender();
   }
@@ -497,23 +539,21 @@ export class Editor {
    * Learn whether the current page's PDF sheet is blank, and re-frame the view
    * if that changes how the page should be displayed.  Runs once per PDF page.
    */
-  async #checkBlankBackdrop() {
-    const page = this.page;
-    const frames = page?.pdfPages || [];
-    if (!frames.length || !this.pdf.isOpen) return;
-    const owner = this.doc;
-    const wanted = frames.map((f) => f.pageNumber);
-    if (page.blankBackdrop !== undefined && page._blankProbe === wanted.join(',')) return;
-    page._blankProbe = wanted.join(',');
+  async #checkBlankBackdrop(page, frames, pdf, rasters) {
+    if (page._blankProbe === frames || rasters.some((frame) => !frame.bitmap)) return;
+    page._blankProbe = frames;
     let blank = true;
-    for (const n of wanted) {
-      // eslint-disable-next-line no-await-in-loop
-      if (!(await this.pdf.pageIsBlank(n))) { blank = false; break; }
+    for (const { pageNumber, bitmap } of rasters) {
+      if (!(await pdf.pageIsBlank(pageNumber, bitmap))) { blank = false; break; }
     }
-    if (this.doc !== owner || this.page !== page) return;
+    if (this.pdf !== pdf || page.pdfPages !== frames) {
+      delete page._blankProbe;
+      return;
+    }
     if (page.blankBackdrop === blank) return;
     page.blankBackdrop = blank;
-    this.centerPage();
+    if (this.page !== page) return;
+    if (!this._lastCameraChange || performance.now() - this._lastCameraChange > 500) this.centerPage();
     this.renderer.invalidate();
     this.requestRender();
     this.onChange?.();
@@ -612,10 +652,13 @@ export class Editor {
    * ---------------------------------------------------------------- */
   gotoPage(i, { fit = false, align = 'top' } = {}) {
     i = clamp(i, 0, this.pageCount - 1);
-    if (i === this.pageIndex && this._visited) return;
+    const page = this.doc.pages[i];
+    if (i === this.pageIndex && this._visitedPage === page) return;
+    this.commitInlineEditor();
+    this.cancelGesture();
     this.pageIndex = i;
     this.doc.currentPage = i;
-    this._visited = true;
+    this._visitedPage = page;
     this.selection.clear();
     this.live = null;
     this._pdfPages = null;
@@ -646,6 +689,8 @@ export class Editor {
 
   addPage(after = this.pageIndex) {
     if (this.blockedByLock()) return;
+    this.commitInlineEditor();
+    this.cancelGesture();
     const p = createPage({ scale: 1 });
     this.doc.pages.splice(after + 1, 0, p);
     this.history.push('添加画纸',
@@ -659,6 +704,8 @@ export class Editor {
   /** Insert a blank page immediately before the current one. */
   addPageBefore(index = this.pageIndex) {
     if (this.blockedByLock()) return;
+    this.commitInlineEditor();
+    this.cancelGesture();
     const at = Math.max(0, index);
     const p = createPage({ scale: 1 });
     this.doc.pages.splice(at, 0, p);
@@ -673,6 +720,8 @@ export class Editor {
   /** Insert a blank page immediately after the current one. */
   addPageAfter(index = this.pageIndex) {
     if (this.blockedByLock()) return;
+    this.commitInlineEditor();
+    this.cancelGesture();
     const at = Math.min(this.pageCount, index + 1);
     const p = createPage({ scale: 1 });
     this.doc.pages.splice(at, 0, p);
@@ -686,6 +735,8 @@ export class Editor {
 
   duplicatePage(index = this.pageIndex) {
     if (this.blockedByLock()) return;
+    this.commitInlineEditor();
+    this.cancelGesture();
     const copy = JSON.parse(JSON.stringify(this.doc.pages[index]));
     this.doc.pages.splice(index + 1, 0, copy);
     this.history.push('复制画纸',
@@ -699,6 +750,8 @@ export class Editor {
   deletePage(index = this.pageIndex) {
     if (this.pageCount <= 1) return;
     if (this.blockedByLock()) return;
+    this.commitInlineEditor();
+    this.cancelGesture();
     const [removed] = this.doc.pages.splice(index, 1);
     this.history.push('删除画纸',
       () => { this.doc.pages.splice(index, 0, removed); this.gotoPage(index, { fit: false }); },
@@ -709,12 +762,18 @@ export class Editor {
   }
 
   movePage(from, to) {
-    if (from === to) return;
+    if (!Number.isInteger(from) || !Number.isInteger(to)
+      || from === to || from < 0 || to < 0 || from >= this.pageCount || to >= this.pageCount) return;
     if (this.blockedByLock()) return;
-    const [p] = this.doc.pages.splice(from, 1);
-    this.doc.pages.splice(to, 0, p);
-    this.history.push('移动画纸', () => this.movePage(to, from), () => this.movePage(from, to));
-    this.gotoPage(to, { fit: false });
+    this.commitInlineEditor();
+    this.cancelGesture();
+    const move = (source, target) => {
+      const [page] = this.doc.pages.splice(source, 1);
+      this.doc.pages.splice(target, 0, page);
+      this.gotoPage(target, { fit: false });
+    };
+    move(from, to);
+    this.history.push('移动画纸', () => move(to, from), () => move(from, to));
     this.onContentChange?.();
     this.onChange?.();
   }
@@ -724,15 +783,16 @@ export class Editor {
    * ---------------------------------------------------------------- */
   addElement(e, { select = false, record = true, label = '添加' } = {}) {
     if (this.blockedByLock()) return null;
-    this.page.elements.push(e);
+    const page = this.page;
+    page.elements.push(e);
     // A new element only changes its own box, so the box is handed to the
     // history push as well: that push asks for a repaint on its own, before the
     // line below runs, and without this it would force a full page rebuild.
-    const region = elementBounds(e);
+    const region = elementPaintBounds(e);
     if (record) {
-      this.withRegion(region, () => this.history.push(label,
-        () => { const i = this.page.elements.indexOf(e); if (i >= 0) this.page.elements.splice(i, 1); this.selection.delete(e); },
-        () => { this.page.elements.push(e); }));
+      this.withRegion(region, () => this.recordPageChange(page, label,
+        () => { const i = page.elements.indexOf(e); if (i >= 0) page.elements.splice(i, 1); this.selection.delete(e); },
+        () => { page.elements.push(e); }));
     }
     if (select) { this.selection.clear(); this.selection.add(e); this.onSelectionChange?.(); }
     this.invalidate(region);
@@ -746,20 +806,22 @@ export class Editor {
    * history entry, one undo, and all of them selected together.
    */
   addElements(list, { select = false, record = true, label = '添加' } = {}) {
+    if (this.blockedByLock()) return [];
     const items = (list || []).filter(Boolean);
     if (!items.length) return [];
     if (items.length === 1) return [this.addElement(items[0], { select, record, label })];
-    for (const e of items) this.page.elements.push(e);
+    const page = this.page;
+    for (const e of items) page.elements.push(e);
     if (record) {
-      this.history.push(label,
+      this.recordPageChange(page, label,
         () => {
           for (const e of items) {
-            const i = this.page.elements.indexOf(e);
-            if (i >= 0) this.page.elements.splice(i, 1);
+            const i = page.elements.indexOf(e);
+            if (i >= 0) page.elements.splice(i, 1);
             this.selection.delete(e);
           }
         },
-        () => { for (const e of items) this.page.elements.push(e); });
+        () => { for (const e of items) page.elements.push(e); });
     }
     if (select) {
       this.selection.clear();
@@ -774,32 +836,31 @@ export class Editor {
 
   removeElements(list, label = '删除') {
     if (this.blockedByLock()) return;
-    const items = list.filter((e) => this.page.elements.includes(e));
+    const page = this.page;
+    const indices = new Map(page.elements.map((e, i) => [e, i]));
+    const items = [...new Set(list)].filter((e) => indices.has(e));
     if (!items.length) return;
 
     // Remember where each element sat so undo can restore the z-order.
     const indexed = items
-      .map((e) => ({ e, i: this.page.elements.indexOf(e) }))
+      .map((e) => ({ e, i: indices.get(e) }))
       .sort((a, b) => a.i - b.i);
     const selectionBefore = new Set(this.selection);
 
     const detach = () => {
-      for (const e of items) {
-        const i = this.page.elements.indexOf(e);
-        if (i >= 0) this.page.elements.splice(i, 1);
-        this.selection.delete(e);
-      }
+      const removed = new Set(items);
+      page.elements = page.elements.filter((e) => !removed.has(e));
+      for (const e of items) this.selection.delete(e);
     };
     const reattach = () => {
       for (const { e, i } of indexed) {
-        if (this.page.elements.includes(e)) continue;
-        this.page.elements.splice(Math.min(i, this.page.elements.length), 0, e);
+        page.elements.splice(i, 0, e);
       }
-      this.selection = new Set([...selectionBefore].filter((e) => this.page.elements.includes(e)));
+      this.selection = new Set(selectionBefore);
     };
 
     detach();
-    this.history.push(label, reattach, detach);
+    this.recordPageChange(page, label, reattach, detach);
     this.invalidate();
     this.onContentChange?.();
     this.onSelectionChange?.();
@@ -819,37 +880,38 @@ export class Editor {
     if (this.blockedByLock()) return 0;
     target = clamp(target, 0, this.pageCount - 1);
     if (target === this.pageIndex) return 0;
-    const items = clone([...this.selection]);
-    if (!items.length) return 0;
+    const src = this.page;
+    const indexed = src.elements.flatMap((element, index) => this.selection.has(element) ? [{ element, index }] : []);
+    if (!indexed.length) return 0;
+    const items = clone(indexed.map(({ element }) => element));
     const dst = this.doc.pages[target];
     if (!dst) return 0;
-    const src = this.page;
-    const sourceItems = [...this.selection];
 
-    const add = () => { dst.elements.push(...items); };
+    const add = () => { dst.elements.push(...items); this.onOtherPageChange?.(dst); };
     const remove = () => {
       for (const e of items) {
         const i = dst.elements.indexOf(e);
         if (i >= 0) dst.elements.splice(i, 1);
       }
+      this.onOtherPageChange?.(dst);
     };
     const detachSource = () => {
-      for (const e of sourceItems) {
-        const i = src.elements.indexOf(e);
-        if (i >= 0) src.elements.splice(i, 1);
-        this.selection.delete(e);
+      for (let i = indexed.length - 1; i >= 0; i--) {
+        const { element, index } = indexed[i];
+        src.elements.splice(index, 1);
+        this.selection.delete(element);
       }
     };
     const reattachSource = () => {
-      for (const e of sourceItems) if (!src.elements.includes(e)) src.elements.push(e);
-      this.selection = new Set(sourceItems);
+      for (const { element, index } of indexed) src.elements.splice(index, 0, element);
+      this.selection = new Set(indexed.map(({ element }) => element));
     };
 
     add();
     if (move) detachSource();
     const label = move ? `移动到第 ${target + 1} 页` : `复制到第 ${target + 1} 页`;
-    this.history.push(label,
-      () => { remove(); if (move) reattachSource(); this.selection = new Set(); this.invalidate(); },
+    this.recordPageChange(src, label,
+      () => { remove(); if (move) reattachSource(); this.invalidate(); },
       () => { add(); if (move) detachSource(); this.invalidate(); });
     if (move) this.selection.clear();
     this.invalidate();
@@ -918,14 +980,15 @@ export class Editor {
    * with Ctrl+Z would come back as it was however long ago the snapshot was
    * taken.  Everything else is copied as it always was.
    */
-  snapshot() {
-    const snap = clone({ elements: this.page.elements, pdfPages: this.page.pdfPages });
-    snap.elements.forEach((c, i) => {
-      if (c.type !== T.ANNOT) return;
-      const live = this.page.elements[i];
-      if (live && live.board) c.board = live.board;
+  snapshot(selection = null) {
+    const page = this.page;
+    const elements = selection ? null : page.elements.slice();
+    const states = [...(selection || elements)].map((element) => {
+      if (element.type !== T.ANNOT) return { element, state: clone(element) };
+      const { board, ...fields } = element;
+      return { element, state: clone(fields), board };
     });
-    return snap;
+    return { page, elements, states };
   }
 
   /** Push a history entry that restores a snapshot taken before an edit. */
@@ -937,8 +1000,9 @@ export class Editor {
       this.blockedByLock();
       return;
     }
-    const after = this.snapshot();
-    this.history.push(label,
+    if (this.page !== before.page) return;
+    const after = this.snapshot(before.elements ? null : before.states.map(({ element }) => element));
+    this.recordPageChange(before.page, label,
       () => { this.restore(before); },
       () => { this.restore(after); });
     this.invalidate();
@@ -947,26 +1011,19 @@ export class Editor {
   }
 
   restore(snap) {
-    // Undo replaces element objects wholesale, so the selection has to be
-    // re-pointed at the restored copies, by index, or it would keep referring
-    // to detached objects.
-    const cur = this.page.elements;
-    const keepIdx = new Set();
-    for (const e of this.selection) {
-      const i = cur.indexOf(e);
-      if (i >= 0) keepIdx.add(i);
+    // Keep element identities so earlier add, delete and edit commands still
+    // point at these objects after an undo of a later transform.
+    for (const { element, state, board } of snap.states) {
+      const liveBoard = element.board || board;
+      for (const key of Object.keys(element)) delete element[key];
+      Object.assign(element, clone(state));
+      if (element.type === T.ANNOT && liveBoard) element.board = liveBoard;
     }
-    this.page.elements = clone(snap.elements);
-    // A note's board is the one object a snapshot does not own, see `snapshot`:
-    // hand the restored copy back the very board the snapshot holds, so the
-    // drawing that was made last is the drawing that comes back.
-    this.page.elements.forEach((c, i) => {
-      if (c.type !== T.ANNOT) return;
-      const src = snap.elements[i];
-      if (src && src.board) c.board = src.board;
-    });
-    this.page.pdfPages = clone(snap.pdfPages);
-    this.selection = new Set([...keepIdx].map((i) => this.page.elements[i]).filter(Boolean));
+    if (snap.elements) {
+      snap.page.elements = snap.elements.slice();
+      const present = new Set(snap.elements);
+      this.selection = new Set([...this.selection].filter((e) => present.has(e)));
+    }
     this.loadPageResources();
     this.invalidate();
   }
@@ -1024,12 +1081,12 @@ export class Editor {
       this.invalidate(before);
       this.invalidate(elementBounds(e));
       this.onSelectionChange?.();
-      this.onContentChange?.();
+      if (!this.locked) this.onContentChange?.();
       this.onChange?.();
       this.requestRender();
     };
     set(open);
-    this.history.push(open ? '展开注释' : '收起注释',
+    if (!this.locked) this.recordPageChange(this.page, open ? '展开注释' : '收起注释',
       () => set(wasOpen), () => set(open));
   }
 
@@ -1116,8 +1173,10 @@ export class Editor {
         }
       }
     }
-    this.page.elements = rest;
-    this.history.push('调整顺序', () => { this.page.elements = before.slice(); this.invalidate(); }, () => { this.page.elements = rest.slice(); this.invalidate(); });
+    if (rest.every((element, index) => element === before[index])) return;
+    const page = this.page;
+    page.elements = rest;
+    this.recordPageChange(page, '调整顺序', () => { page.elements = before.slice(); }, () => { page.elements = rest.slice(); });
     this.invalidate();
     this.onContentChange?.();
     this.onChange?.();
@@ -1129,39 +1188,45 @@ export class Editor {
     // Copying a locked board is fine and useful — it is how a page of notes is
     // quoted somewhere else — but cutting takes the objects away.
     if (cut && this.blockedByLock()) return;
-    this.clipboard = { elements: clone([...this.selection]), files: new Map() };
-    for (const e of this.clipboard.elements) {
-      if (e.fileName && this.resources.isNew(e.fileName)) this.clipboard.files.set(e.fileName, this.resources.local.get(e.fileName).blob);
-    }
+    const elements = clone([...this.selection]);
+    const files = new Map([...pageImageNames({ elements })].map((name) => [name, this.resources.imageSource(name)]));
+    this.clipboard = { elements, files, resources: this.resources };
     if (cut) this.deleteSelection();
   }
 
-  paste(offset = 16) {
+  async paste(offset = 16) {
     if (!this.clipboard || !this.clipboard.elements.length) return;
     if (this.blockedByLock()) return;
-    const d = offset / this.camera.zoom;
-    const copies = [];
-    for (const src of clone(this.clipboard.elements)) {
-      if (src.fileName && this.clipboard.files.has(src.fileName)) {
-        const rec = this.resources.local.get(src.fileName);
-        // Re-register so the copy owns its own resource entry.
-        const blob = this.clipboard.files.get(src.fileName);
-        void rec;
-        blob.arrayBuffer().then((buf) => this.resources.addBytes(new Uint8Array(buf), src.fileName.split('.').pop()));
+    const clipboard = this.clipboard;
+    const page = this.page;
+    const resources = this.resources;
+    const copies = clone(clipboard.elements);
+    if (resources !== clipboard.resources && clipboard.files.size) {
+      let files;
+      try {
+        files = await Promise.all([...clipboard.files].map(async ([name, read]) => [name, await read?.()]));
+      } catch (err) {
+        this.onResourceError?.(err);
+        return;
       }
-      translateElement(src, d, d);
-      this.page.elements.push(src);
-      copies.push(src);
+      if (this.page !== page || this.resources !== resources || this.locked) return;
+      if (files.some(([, bytes]) => !bytes)) {
+        this.onResourceError?.(new Error('剪贴板中的图片资源缺失'));
+        return;
+      }
+      const names = new Map(files.map(([name, bytes]) => [name, resources.addBytes(bytes, name.split('.').pop())]));
+      const updateNames = (elements) => {
+        for (const element of elements) {
+          if (element.type === T.IMAGE && names.has(element.fileName)) element.fileName = names.get(element.fileName);
+          for (const inner of element.board?.pages || []) updateNames(inner.elements);
+        }
+      };
+      updateNames(copies);
     }
-    const before = this.page.elements.slice(0, this.page.elements.length - copies.length);
-    this.history.push('粘贴',
-      () => { for (const c of copies) { const i = this.page.elements.indexOf(c); if (i >= 0) this.page.elements.splice(i, 1); } this.invalidate(); },
-      () => { this.page.elements = [...before, ...copies]; this.invalidate(); });
-    this.selection = new Set(copies);
-    this.onSelectionChange?.();
-    this.invalidate();
-    this.onContentChange?.();
-    this.onChange?.();
+    const d = offset / this.camera.zoom;
+    for (const element of copies) translateElement(element, d, d);
+    this.addElements(copies, { select: true, label: '粘贴' });
+    this.loadPageResources();
   }
 
   duplicateSelection() {
@@ -1174,7 +1239,7 @@ export class Editor {
   nudgeSelection(dx, dy) {
     if (!this.selection.size) return;
     if (this.blockedByLock()) return;
-    const before = this.snapshot();
+    const before = this.snapshot(this.selection);
     for (const e of this.selection) translateElement(e, dx, dy);
     this.commitSnapshot(before, '移动');
   }
@@ -1215,7 +1280,7 @@ export class Editor {
   /** Put a toolbar state back, the counterpart of `captureToolState`. */
   applyToolState(state) {
     if (!state) return;
-    this.currentTool?.cancel?.(this);
+    this.cancelGesture();
     this.tool = state.tool || 'pen';
     this.prevTool = state.prevTool || 'pen';
     this.shapeKind = state.shapeKind;
@@ -1255,7 +1320,7 @@ export class Editor {
     // A locked board only lends the tools that read it: selecting, the marquee,
     // panning and the laser.  Everything else would leave a mark.
     if (this.locked && !READ_ONLY_TOOLS.has(name)) { this.blockedByLock(); return; }
-    this.currentTool?.cancel?.(this);
+    this.cancelGesture();
     this.prevTool = this.tool;
     this.tool = name;
     this.live = null;
@@ -1264,7 +1329,23 @@ export class Editor {
     this.requestRender();
   }
 
-  get currentTool() { return TOOLS[this.tool]; }
+  get currentTool() { return this.tools[this.tool]; }
+
+  cancelGesture() {
+    this.currentTool?.cancel?.(this);
+    this.mode = 'idle';
+    this.live = null;
+    this.guides = null;
+    this._pinch = null;
+    this._rulerDrag = null;
+    const pointers = [...this.pointers.keys()];
+    this.pointers.clear();
+    for (const id of pointers) {
+      if (this.canvas.hasPointerCapture?.(id)) this.canvas.releasePointerCapture(id);
+    }
+    this.canvas.classList.remove('panning');
+    this.requestRender();
+  }
 
   /* ---------------------------------------------------------------- *
    * Pointer / keyboard plumbing
@@ -1276,8 +1357,13 @@ export class Editor {
     c.addEventListener('pointerdown', (ev) => this.#onPointerDown(ev));
     c.addEventListener('pointermove', (ev) => this.#onPointerMove(ev));
     c.addEventListener('pointerup', (ev) => this.#onPointerUp(ev));
-    c.addEventListener('pointercancel', (ev) => this.#onPointerUp(ev));
-    c.addEventListener('pointerleave', (ev) => this.#onPointerUp(ev));
+    const cancel = (ev) => { if (this.pointers.has(ev.pointerId)) this.cancelGesture(); };
+    c.addEventListener('pointercancel', cancel);
+    // WebView2 can release capture without ending the gesture. Pointer up,
+    // cancellation, leaving the canvas and window blur settle the gesture.
+    c.addEventListener('pointerleave', (ev) => {
+      if (!c.hasPointerCapture?.(ev.pointerId)) this.#onPointerUp(ev);
+    });
     c.addEventListener('dblclick', (ev) => this.#onDblClick(ev));
     c.addEventListener('contextmenu', (ev) => ev.preventDefault());
     c.addEventListener('wheel', (ev) => this.#onWheel(ev), { passive: false });
@@ -1294,7 +1380,10 @@ export class Editor {
     return this._canvasRect;
   }
 
+  forgetCanvasPosition() { this._canvasRect = null; }
+
   #onPointerDown(ev) {
+    if (ev.button === 2) return;
     if (this.host.querySelector('.wb-inline-editor')) this.commitInlineEditor();
     // Capture keeps the stroke alive when the pointer leaves the canvas. The
     // call throws for a pointer id the browser does not consider active, which
@@ -1308,6 +1397,7 @@ export class Editor {
       this.currentTool?.cancel?.(this);
       this.mode = 'pinch';
       this.live = null;
+      this.canvas.classList.remove('panning');
       this._pinch = pinchState(this.pointers);
       return;
     }
@@ -1318,7 +1408,6 @@ export class Editor {
       this.canvas.classList.add('panning');
       return;
     }
-    if (ev.button === 2) return;
     const rHit = this.rulerAt(sp);
     if (rHit) {
       this.mode = 'ruler';
@@ -1359,19 +1448,18 @@ export class Editor {
 
   #pointerMoved(ev) {
     const sp = this.#localPoint(ev);
-    if (!this.pointers.has(ev.pointerId) && this.mode === 'idle') {
-      this.currentTool?.hover?.(this, screenToWorld(this.camera, sp.x, sp.y), ev, sp);
+    if (this.mode === 'idle') {
       this.#updateCursor(sp);
-      this.requestRender();
       return;
     }
+    if (!this.pointers.has(ev.pointerId)) return;
     this.pointers.set(ev.pointerId, sp);
 
     if (this.mode === 'pinch' && this.pointers.size >= 2) {
       const next = pinchState(this.pointers);
       if (this._pinch) {
         const factor = next.dist / (this._pinch.dist || 1);
-        this.zoomAt(this.camera.zoom * factor, next.cx, next.cy);
+        this.zoomAt(this.camera.zoom * factor, this._pinch.cx, this._pinch.cy);
         this.panBy(next.cx - this._pinch.cx, next.cy - this._pinch.cy);
       }
       this._pinch = next;
@@ -1403,6 +1491,7 @@ export class Editor {
   }
 
   #onPointerUp(ev) {
+    if (!this.pointers.has(ev.pointerId)) return;
     const sp = this.#localPoint(ev);
     const wp = screenToWorld(this.camera, sp.x, sp.y);
     this.pointers.delete(ev.pointerId);
@@ -1421,6 +1510,10 @@ export class Editor {
     if (this.mode === 'draw') {
       this.currentTool?.up?.(this, wp, ev, sp);
       this.mode = 'idle';
+      if (this.tool === 'pen' || this.tool === 'highlighter') {
+        this._lastInkFinish = performance.now();
+        if (this._pdfDeferredForInk) this.#scheduleSettleRender();
+      }
     }
     this.requestRender();
   }
@@ -1432,8 +1525,9 @@ export class Editor {
    */
   pickAt(p, tol) {
     const t = tol == null ? 6 / this.camera.zoom : tol;
-    const list = [...this.page.elements].reverse();
-    for (const e of list) {
+    const list = this.page.elements;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const e = list[i];
       if (e.locked || e.hidden) continue;
       if (IS_OBJECT.has(e.type)) {
         const b = localBounds(e);
@@ -1716,7 +1810,7 @@ export class Editor {
     if (r) { this.canvas.style.cursor = r === 'rotate' ? 'grab' : 'move'; return; }
     // The open/close button of an annotation is a button wherever the pointer
     // is: it says so with the pointer cursor even on a locked board.
-    if (this.currentTool === TOOLS.select || this.currentTool === TOOLS.marquee) {
+    if (this.tool === 'select' || this.tool === 'marquee') {
       const wp = this.screenToWorld(sp.x, sp.y);
       if (this.annotToggleAt(wp)) { this.canvas.style.cursor = 'pointer'; return; }
     }

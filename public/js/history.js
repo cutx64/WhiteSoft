@@ -30,14 +30,14 @@ export class History {
     this.stack.push({ label, undo, redo });
     if (this.stack.length > this.limit) this.stack.shift();
     this.index = this.stack.length - 1;
-    this.onChange?.();
+    this.onChange?.('push');
   }
 
   undo() {
     if (!this.canUndo) return false;
     const e = this.stack[this.index--];
     e.undo();
-    this.onChange?.();
+    this.onChange?.('undo');
     return e.label;
   }
 
@@ -45,7 +45,7 @@ export class History {
     if (!this.canRedo) return false;
     const e = this.stack[++this.index];
     e.redo();
-    this.onChange?.();
+    this.onChange?.('redo');
     return e.label;
   }
 

@@ -1,7 +1,7 @@
 // Command patchwebview applies the fixes the vendored webview library needs.
 //
-// Two problems, both fatal when the WebView2 environment cannot be created,
-// which happens when another process still holds the profile directory:
+// Protect failed WebView2 initialisation and pass the selected profile path to
+// the loader.
 //
 //  1. `m_webview` is dereferenced without a null check, so the first call
 //     raises an access violation that kills the process before it can report
@@ -9,6 +9,8 @@
 //  2. Nothing exposes whether the engine actually came up, so the program
 //     cannot tell a working window from an empty one. `webview_engine_ready`
 //     is added for that.
+//  3. The built-in loader uses the supplied path directly. Read the profile
+//     override before falling back to the upstream path.
 //
 // Running it twice is harmless: an already patched tree is left alone.
 //
@@ -16,6 +18,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"os"
@@ -31,6 +34,43 @@ type edit struct {
 }
 
 var edits = []edit{
+	{
+		want: "    wchar_t currentExePath[MAX_PATH];\n" +
+			"    GetModuleFileNameW(nullptr, currentExePath, MAX_PATH);\n" +
+			"    wchar_t *currentExeName = PathFindFileNameW(currentExePath);\n\n" +
+			"    wchar_t dataPath[MAX_PATH];\n" +
+			"    if (!SUCCEEDED(\n" +
+			"            SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, dataPath))) {\n" +
+			"      return false;\n" +
+			"    }\n" +
+			"    wchar_t userDataFolder[MAX_PATH];\n" +
+			"    PathCombineW(userDataFolder, dataPath, currentExeName);",
+		with: "    std::wstring configuredFolder;\n" +
+			"    const auto folderSize = GetEnvironmentVariableW(\n" +
+			"        L\"WEBVIEW2_USER_DATA_FOLDER\", nullptr, 0);\n" +
+			"    if (folderSize) {\n" +
+			"      configuredFolder.resize(folderSize);\n" +
+			"      const auto written = GetEnvironmentVariableW(\n" +
+			"          L\"WEBVIEW2_USER_DATA_FOLDER\", &configuredFolder[0], folderSize);\n" +
+			"      if (!written || written >= folderSize) {\n" +
+			"        return false;\n" +
+			"      }\n" +
+			"      configuredFolder.resize(written);\n" +
+			"    }\n\n" +
+			"    wchar_t defaultFolder[MAX_PATH]{};\n" +
+			"    if (configuredFolder.empty()) {\n" +
+			"      wchar_t currentExePath[MAX_PATH];\n" +
+			"      const auto exeSize = GetModuleFileNameW(nullptr, currentExePath, MAX_PATH);\n" +
+			"      wchar_t dataPath[MAX_PATH];\n" +
+			"      if (!exeSize || exeSize >= MAX_PATH || FAILED(SHGetFolderPathW(\n" +
+			"              nullptr, CSIDL_APPDATA, nullptr, 0, dataPath)) ||\n" +
+			"          !PathCombineW(defaultFolder, dataPath, PathFindFileNameW(currentExePath))) {\n" +
+			"        return false;\n" +
+			"      }\n" +
+			"    }\n" +
+			"    const wchar_t *userDataFolder =\n" +
+			"        configuredFolder.empty() ? defaultFolder : configuredFolder.c_str();",
+	},
 	// The query itself, declared next to the other C entry points.
 	{
 		want: "WEBVIEW_API void webview_navigate(webview_t w, const char *url);",
@@ -142,6 +182,37 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	if err := syncHeaderDigest(header, filepath.Join(*root, "webview.cc")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+// cgo caches the C++ translation unit without tracking headers in subfolders.
+// Put the digest in the translation unit so a header edit invalidates that cache.
+func syncHeaderDigest(header, source string) error {
+	bytes, err := os.ReadFile(header)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	const marker = "// WhiteSoft webview.h SHA-256: "
+	text := string(raw)
+	lineEnding := "\n"
+	if strings.Contains(text, "\r\n") {
+		lineEnding = "\r\n"
+	}
+	if strings.HasPrefix(text, marker) {
+		_, text, _ = strings.Cut(text, "\n")
+	}
+	updated := fmt.Sprintf("%s%x%s%s", marker, sha256.Sum256(bytes), lineEnding, text)
+	if updated == string(raw) {
+		return nil
+	}
+	return os.WriteFile(source, []byte(updated), 0o644)
 }
 
 // patchFile applies every edit once. It reports whether anything changed and

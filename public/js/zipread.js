@@ -33,6 +33,7 @@ const EOCD64_LOC_SIG = 0x07064b50;
 const EOCD64_SIG = 0x06064b50;
 const CEN_SIG = 0x02014b50;
 const LOC_SIG = 0x04034b50;
+const decoder = new TextDecoder();
 
 export class ZipReader {
   constructor(file, entries) {
@@ -47,7 +48,10 @@ export class ZipReader {
     const tail = new Uint8Array(await file.slice(file.size - tailLen).arrayBuffer());
     let eocd = -1;
     for (let i = tail.length - 22; i >= 0; i--) {
-      if (readU32(tail, i) === EOCD_SIG) { eocd = i; break; }
+      if (readU32(tail, i) === EOCD_SIG && i + 22 + readU16(tail, i + 20) === tail.length) {
+        eocd = i;
+        break;
+      }
     }
     if (eocd < 0) throw new Error('不是有效的 .note：找不到 ZIP 目录');
 
@@ -71,11 +75,15 @@ export class ZipReader {
       }
     }
 
+    const directoryEnd = file.size - tailLen + eocd;
+    if (!Number.isSafeInteger(cenOffset + cenSize) || cenOffset + cenSize > directoryEnd || entryCount * 46 > cenSize) {
+      throw new Error('ZIP 目录不完整');
+    }
     const cen = new Uint8Array(await file.slice(cenOffset, cenOffset + cenSize).arrayBuffer());
     const entries = new Map();
     let off = 0;
-    for (let i = 0; i < entryCount && off + 46 <= cen.length; i++) {
-      if (readU32(cen, off) !== CEN_SIG) break;
+    for (let i = 0; i < entryCount; i++) {
+      if (off + 46 > cen.length || readU32(cen, off) !== CEN_SIG) throw new Error('ZIP 目录条目不完整');
       const method = readU16(cen, off + 10);
       const crc = readU32(cen, off + 16);
       let csize = readU32(cen, off + 20);
@@ -84,7 +92,9 @@ export class ZipReader {
       const extraLen = readU16(cen, off + 30);
       const commentLen = readU16(cen, off + 32);
       let offset = readU32(cen, off + 42);
-      const name = new TextDecoder().decode(cen.subarray(off + 46, off + 46 + nameLen));
+      const end = off + 46 + nameLen + extraLen + commentLen;
+      if (end > cen.length) throw new Error('ZIP 目录条目不完整');
+      const name = decoder.decode(cen.subarray(off + 46, off + 46 + nameLen));
 
       if (usize === 0xffffffff || csize === 0xffffffff || offset === 0xffffffff) {
         let e = off + 46 + nameLen;
@@ -92,8 +102,11 @@ export class ZipReader {
         while (e + 4 <= eEnd) {
           const id = readU16(cen, e);
           const sz = readU16(cen, e + 2);
+          if (e + 4 + sz > eEnd) break;
           if (id === 0x0001) {
             let p = e + 4;
+            const required = 8 * [usize, csize, offset].filter((value) => value === 0xffffffff).length;
+            if (sz < required) throw new Error('ZIP64 条目信息不完整：' + name);
             if (usize === 0xffffffff) { usize = Number(readU64(cen, p)); p += 8; }
             if (csize === 0xffffffff) { csize = Number(readU64(cen, p)); p += 8; }
             if (offset === 0xffffffff) { offset = Number(readU64(cen, p)); p += 8; }
@@ -102,8 +115,11 @@ export class ZipReader {
           e += 4 + sz;
         }
       }
+      if (![usize, csize, offset].every(Number.isSafeInteger) || offset + 30 + csize > cenOffset) {
+        throw new Error('ZIP 条目范围无效：' + name);
+      }
       entries.set(name, { name, method, csize, usize, offset, crc });
-      off += 46 + nameLen + extraLen + commentLen;
+      off = end;
     }
     return new ZipReader(file, entries);
   }
@@ -119,36 +135,41 @@ export class ZipReader {
    * Copying an untouched entry this way keeps its size and its compression
    * method, which is what lets an in-place save stay the same size.
    */
-  async raw(name) {
+  async raw(name, { asBlob = false } = {}) {
     const e = this.entries.get(name);
     if (!e) return null;
     const head = new Uint8Array(await this.file.slice(e.offset, e.offset + 30).arrayBuffer());
     if (head.length < 30 || readU32(head, 0) !== LOC_SIG) throw new Error('损坏的 ZIP 条目：' + name);
     const start = e.offset + 30 + readU16(head, 26) + readU16(head, 28);
-    const data = new Uint8Array(await this.file.slice(start, start + e.csize).arrayBuffer());
+    const bytes = this.file.slice(start, start + e.csize);
+    if (bytes.size !== e.csize) throw new Error('ZIP 条目数据不完整：' + name);
+    const data = asBlob ? bytes : new Uint8Array(await bytes.arrayBuffer());
     return { entry: e, data };
   }
 
   /** Inflate one entry; returns `null` when the archive has no such name. */
   async read(name) {
-    const e = this.entries.get(name);
-    if (!e) return null;
-    const head = new Uint8Array(await this.file.slice(e.offset, e.offset + 30).arrayBuffer());
-    if (head.length < 30 || readU32(head, 0) !== LOC_SIG) throw new Error('损坏的 ZIP 条目：' + name);
-    const start = e.offset + 30 + readU16(head, 26) + readU16(head, 28);
-    const raw = new Uint8Array(await this.file.slice(start, start + e.csize).arrayBuffer());
-    if (e.method === 0) return raw;
+    const result = await this.raw(name);
+    if (!result) return null;
+    const { entry: e, data: raw } = result;
+    if (e.method === 0 && raw.length === e.usize) return raw;
     if (e.method === 8) {
       const fflate = await loadFflate();
-      return fflate.inflateSync(raw);
+      const data = raw.length >= 256 * 1024 && typeof Worker === 'function' && fflate.inflate
+        ? await new Promise((resolve, reject) => {
+          fflate.inflate(raw, { consume: true }, (err, bytes) => err ? reject(err) : resolve(bytes));
+        })
+        : fflate.inflateSync(raw);
+      if (data.length === e.usize) return data;
     }
+    if (e.method === 0 || e.method === 8) throw new Error('ZIP 条目大小不匹配：' + name);
     throw new Error(`不支持的压缩方式 ${e.method}：${name}`);
   }
 
   /** Inflate one entry as UTF-8 text. */
   async text(name) {
     const bytes = await this.read(name);
-    return bytes ? new TextDecoder().decode(bytes) : null;
+    return bytes ? decoder.decode(bytes) : null;
   }
 
   /** Inflate one entry as parsed JSON. */

@@ -35,8 +35,9 @@ type closeGuard struct {
 	view     webview.WebView
 	hwnd     uintptr
 	prevProc uintptr
-	approved atomic.Bool // the page let the window go
-	asking   atomic.Bool // a question is on its way to the page
+	approved atomic.Bool
+	next     atomic.Uint64
+	asking   atomic.Uint64
 }
 
 // activeGuard is read by the window procedure, which is a C callback and cannot
@@ -51,8 +52,9 @@ var windowProc = syscall.NewCallback(func(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	}
 	if msg == wmClose && !g.approved.Load() {
-		if g.asking.CompareAndSwap(false, true) {
-			g.ask()
+		id := g.next.Add(1)
+		if g.asking.CompareAndSwap(0, id) {
+			g.ask(id)
 		}
 		return 0
 	}
@@ -76,20 +78,22 @@ func installCloseGuard(w webview.WebView, hwnd uintptr) *closeGuard {
 	activeGuard = g
 	if err := w.Bind("whitesoftClose", func() {
 		g.approved.Store(true)
-		g.asking.Store(false)
+		g.asking.Store(0)
 		g.postClose()
 	}); err != nil {
+		procSetWindowLongPtrW.Call(hwnd, gwlpWndProc, prev)
+		activeGuard = nil
 		return nil
 	}
 	// The page calls this as soon as it has the question in hand, which stops
 	// the grace timer: the user may take as long as they like over the answer.
-	_ = w.Bind("whitesoftHold", func() { g.asking.Store(false) })
+	_ = w.Bind("whitesoftHold", func() { g.asking.Store(0) })
 	return g
 }
 
 // ask hands the question to the page.  A page without the handler closes, which
 // is what a window that never loaded should do.
-func (g *closeGuard) ask() {
+func (g *closeGuard) ask(id uint64) {
 	w := g.view
 	w.Dispatch(func() {
 		w.Eval(`(function () {
@@ -99,7 +103,7 @@ func (g *closeGuard) ask() {
 		})()`)
 	})
 	time.AfterFunc(closeGrace, func() {
-		if g.asking.CompareAndSwap(true, false) {
+		if g.asking.CompareAndSwap(id, 0) {
 			g.close()
 		}
 	})

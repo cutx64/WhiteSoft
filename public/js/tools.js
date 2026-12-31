@@ -11,6 +11,7 @@ import {
   handlePositions, rotateHandlePosition, handleAnchor, HANDLE_IS_HORIZONTAL, HANDLE_IS_VERTICAL,
 } from './geometry.js';
 import { clamp, clone } from './util.js';
+import { elementPaintBounds } from './render.js';
 import {
   T, makeInk, makePointsElement, makeText, makeTable, makeReaction, makeAnnot,
   hitTest, elementBounds, localBounds, elementPoints, translateElement, scaleElement, rotateElement,
@@ -29,14 +30,11 @@ function replaceData(target, src) {
   Object.assign(target, src);
 }
 
-function applyToSelection(ed, origins, fn) {
-  const sel = [...ed.selection];
-  origins.forEach((orig, i) => {
-    const e = sel[i];
-    if (!e) return;
-    replaceData(e, clone(orig));
-    fn(e, i);
-  });
+function applyToSelection(origins, transform) {
+  for (const { element, state } of origins) {
+    replaceData(element, state);
+    transform(element);
+  }
 }
 
 function snapPoint(ed, p) {
@@ -124,26 +122,37 @@ function makePenTool(kind) {
       return !(ev ? ev.shiftKey : this._shiftSeen);
     },
     down(ed, p, ev) {
-      this._pts = [snapPoint(ed, { x: p.x, y: p.y, pr: pressure(ev) })];
+      this._tip = kind === 'pen' ? ed.pen.brushTip : null;
+      this._sampleTime = ev?.timeStamp;
+      this._pts = [snapPoint(ed, { x: p.x, y: p.y, pr: pressure(ev, this._tip === 'brush' ? 0.7 : 0.5) })];
       // The ruler, the highlighter's "draw straight lines" switch and Shift all
       // collapse the stroke to a single segment between two endpoints.
       this._lineMode = ed.ruler.active || (kind === 'highlighter' && !!ed.highlighter.straight);
       this._shiftStraight = false;
       this._shiftSeen = false;
       this._liveStale = false;
+      if (kind === 'pen') this._update(ed);
     },
     move(ed, p, ev) {
       if (!this._pts) return;
       if (ev.shiftKey) this._shiftSeen = true;
       const last = this._pts[this._pts.length - 1];
-      const q = snapPoint(ed, { x: p.x, y: p.y, pr: pressure(ev) });
-      if (!this._lineMode && Math.hypot(q.x - last.x, q.y - last.y) < MIN_DRAW_DIST / ed.camera.zoom) {
+      const q = snapPoint(ed, { x: p.x, y: p.y, pr: pressure(ev, ev.type === 'pointerup' ? last.pr : 0.5) });
+      const distance = Math.hypot(q.x - last.x, q.y - last.y) * ed.camera.zoom;
+      if (!this._lineMode && distance < MIN_DRAW_DIST) {
         // A sample that adds nothing still ends the burst it arrived in, so the
         // preview built from the points collected inside it has to land now.
         if (this._liveStale) this._update(ed);
         return;
       }
-      if (this._lineMode || ev.shiftKey) {
+      if (this._tip === 'brush' && ev.pointerType !== 'pen' && ev.type !== 'pointerup') {
+        const elapsed = Math.max(4, ev.timeStamp - this._sampleTime || 0);
+        const speed = distance / elapsed;
+        const target = 0.23 + 0.67 / (1 + speed * 0.9);
+        q.pr = last.pr + (target - last.pr) * (1 - Math.exp(-elapsed / 38));
+      }
+      this._sampleTime = ev.timeStamp;
+      if (this._lineMode || ev.shiftKey || (ev.type === 'pointerup' && this._shiftStraight)) {
         this._pts = [this._pts[0], this._flatten(ed, ev, q)];
         this._shiftStraight = true;
       } else {
@@ -159,8 +168,15 @@ function makePenTool(kind) {
       if (!flattenIfHorizontal(Math.abs(q.y - a.y), Math.abs(q.x - a.x), ed.camera.zoom)) return q;
       return { ...q, y: a.y };
     },
-    up(ed) {
+    up(ed, point, ev) {
       if (!this._pts) return;
+      if (point && ev) {
+        const end = snapPoint(ed, point);
+        const last = this._pts[this._pts.length - 1];
+        if (Math.hypot(end.x - last.x, end.y - last.y) * ed.camera.zoom >= MIN_DRAW_DIST) {
+          this.move(ed, point, ev);
+        }
+      }
       let pts = this._pts.length === 1
         ? [this._pts[0], { ...this._pts[0], x: this._pts[0].x + 0.01 }]
         : this._pts;
@@ -175,8 +191,8 @@ function makePenTool(kind) {
       const stroke = withOpacity(cfg.color, cfg.opacity);
       let e;
       if (kind === 'pen') {
-        const dense = this._lineMode || this._shiftStraight ? pts : smoothPoints(pts, 1);
-        e = makeInk({ stroke, width, points: dense });
+        e = makeInk({ stroke, width, points: pts });
+        if (this._tip) e.brushTip = this._tip;
         if (cfg.inkGradient) e.inkGradient = cfg.inkGradient;
         if (cfg.arrow && cfg.arrow !== 'none') e.arrow = cfg.arrow;
       } else {
@@ -209,11 +225,12 @@ function makePenTool(kind) {
       const width = strokeWidthFor(ed, kind, cfg);
       const stroke = withOpacity(cfg.color, cfg.opacity);
       if (kind === 'pen') {
-        ed.live = makeInk({ stroke, width, points: this._pts });
+        ed.live = { type: T.INK, stroke, width, inks: this._pts };
+        if (this._tip) ed.live.brushTip = this._tip;
         if (cfg.inkGradient) ed.live.inkGradient = cfg.inkGradient;
         if (cfg.arrow && cfg.arrow !== 'none') ed.live.arrow = cfg.arrow;
       } else {
-        ed.live = makePointsElement(T.HIGHLIGHTER, { stroke, width, points: this._pts, closed: false });
+        ed.live = { type: T.HIGHLIGHTER, stroke, width, points: this._pts, _preview: true };
         if (this._lineMode) ed.live.cap = 'round';
       }
     },
@@ -302,39 +319,50 @@ export function isErasable(e) {
 export const eraserTool = {
   name: 'eraser',
   cursor: 'cell',
-  _snap: null,
-  _removed: null,
   down(ed, p) {
-    this._snap = ed.snapshot();
-    this._removed = new Set();
+    this._page = ed.page;
+    this._before = ed.page.elements.slice();
+    this._selection = new Set(ed.selection);
     this._erase(ed, p);
   },
   move(ed, p) { this._erase(ed, p); },
   up(ed) {
-    if (this._removed && this._removed.size) {
-      ed.commitSnapshot(this._snap, '擦除');
+    const page = this._page;
+    if (page && page.elements.length !== this._before.length) {
+      const before = this._before;
+      const after = page.elements.slice();
+      ed.recordPageChange(page, '擦除',
+        () => { page.elements = before.slice(); ed.selection.clear(); },
+        () => { page.elements = after.slice(); ed.selection.clear(); });
+      ed.onContentChange?.();
     }
-    this._snap = null; this._removed = null;
+    this._page = this._before = this._selection = null;
   },
-  cancel(ed) { if (this._snap) ed.restore(this._snap); this._snap = null; this._removed = null; },
+  cancel(ed) {
+    if (this._page && this._page.elements.length !== this._before.length) {
+      this._page.elements = this._before;
+      ed.selection = this._selection;
+      ed.invalidate();
+      ed.onSelectionChange?.();
+    }
+    this._page = this._before = this._selection = null;
+  },
   _erase(ed, p) {
+    if (!this._page) return;
     const radius = ed.eraserSize / ed.camera.zoom;
-    let hit = false;
-    for (let i = ed.page.elements.length - 1; i >= 0; i--) {
-      const e = ed.page.elements[i];
-      if (this._removed.has(e) || !isErasable(e)) continue;
+    let dirty = null;
+    const elements = this._page.elements;
+    for (let i = elements.length - 1; i >= 0; i--) {
+      const e = elements[i];
+      if (e.locked || e.hidden || !isErasable(e)) continue;
       if (hitTest(e, p.x, p.y, radius)) {
-        this._removed.add(e);
-        ed.page.elements.splice(i, 1);
+        const bounds = elementPaintBounds(e);
+        dirty = dirty ? dirty.union(bounds) : bounds;
+        elements.splice(i, 1);
         ed.selection.delete(e);
-        hit = true;
       }
     }
-    if (hit) { ed.invalidate(); ed.onSelectionChange?.(); }
-  },
-  overlay(ed, ctx) {
-    if (!this._removed) return;
-    void ctx;
+    if (dirty) { ed.invalidate(dirty); ed.onSelectionChange?.(); }
   },
 };
 
@@ -660,11 +688,11 @@ function makeSelectTool(mode) {
       }
       if (handle) {
         this._handle = handle;
-        this._origins = [...ed.selection].map((e) => clone(e));
+        this._origins = [...ed.selection].map((element) => ({ element, state: { ...element } }));
         this._frame = ed.selectionFrame();
         this._moveOrigin = { x: p.x, y: p.y };
         this._rotStart = Math.atan2(p.y - this._frame.local.cy, p.x - this._frame.local.cx);
-        this._snap = ed.snapshot();
+        this._snap = ed.snapshot(ed.selection);
         return;
       }
 
@@ -674,10 +702,10 @@ function makeSelectTool(mode) {
       // marquee / lasso, and whatever sits under the cursor is ignored until
       // the region is settled on release.
       if (hit && ed.selection.has(hit) && !ev.shiftKey) {
-        this._origins = [...ed.selection].map((e) => clone(e));
+        this._origins = [...ed.selection].map((element) => ({ element, state: { ...element } }));
         this._frame = ed.selectionFrame();
         this._moveOrigin = { x: p.x, y: p.y };
-        this._snap = ed.snapshot();
+        this._snap = ed.snapshot(ed.selection);
         this._moving = true;
         ed.requestRender();
         return;
@@ -685,7 +713,6 @@ function makeSelectTool(mode) {
 
       this._pressHit = hit || null;
       this._moved = false;
-      this._snap = ed.snapshot();
       if (mode === 'lasso') this._lasso = [{ x: p.x, y: p.y }];
       else this._start = { x: p.x, y: p.y };
       ed.requestRender();
@@ -702,7 +729,7 @@ function makeSelectTool(mode) {
         } else {
           ed.guides = null;
         }
-        applyToSelection(ed, this._origins, (e) => translateElement(e, dx, dy));
+        applyToSelection(this._origins, (e) => translateElement(e, dx, dy));
         ed.renderer.invalidate();
         ed.requestRender();
         return;
@@ -725,12 +752,14 @@ function makeSelectTool(mode) {
       if (this._handle) {
         this._handle = null; this._origins = null; this._frame = null;
         if (this._snap) ed.commitSnapshot(this._snap, '变换');
+        this._snap = null;
         return;
       }
       if (this._moving) {
         this._moving = false;
         ed.guides = null;
         if (this._snap) ed.commitSnapshot(this._snap, '移动');
+        this._snap = null;
         this._origins = null; this._frame = null;
         return;
       }
@@ -767,6 +796,8 @@ function makeSelectTool(mode) {
     },
 
     cancel(ed) {
+      if (this._snap) ed.restore(this._snap);
+      this._snap = this._origins = null;
       this._lasso = null; this._start = null; this._marquee = null;
       this._moving = false; this._handle = null; this._frame = null;
       this._pressHit = null; this._moved = false;
@@ -798,7 +829,7 @@ function makeSelectTool(mode) {
         let d = a - this._rotStart;
         if (ev.shiftKey) d = Math.round(d / (Math.PI / 12)) * (Math.PI / 12);
         const c = { x: b0.cx, y: b0.cy };
-        applyToSelection(ed, this._origins, (e) => rotateElement(e, d, c));
+        applyToSelection(this._origins, (e) => rotateElement(e, d, c));
         ed.renderer.invalidate();
         ed.requestRender();
         return;
@@ -841,7 +872,7 @@ function makeSelectTool(mode) {
       if (Math.abs(sx) < 0.02) sx = sx < 0 ? -0.02 : 0.02;
       if (Math.abs(sy) < 0.02) sy = sy < 0 ? -0.02 : 0.02;
 
-      applyToSelection(ed, this._origins, (e) => scaleElementRotated(e, sx, sy, anchor, rot, b0));
+      applyToSelection(this._origins, (e) => scaleElementRotated(e, sx, sy, anchor, rot, b0));
       ed.renderer.invalidate();
       ed.requestRender();
     },
