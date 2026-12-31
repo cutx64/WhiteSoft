@@ -289,8 +289,8 @@ class App {
 
     if (mod) {
       switch (e.key.toLowerCase()) {
-        case 'z': e.preventDefault(); e.shiftKey ? ed.history.redo() : ed.history.undo(); ed.invalidate(); ed.requestRender(); return true;
-        case 'y': e.preventDefault(); ed.history.redo(); ed.invalidate(); ed.requestRender(); return true;
+        case 'z': e.preventDefault(); this.annotLayer.changeHistory(panel, e.shiftKey); return true;
+        case 'y': e.preventDefault(); this.annotLayer.changeHistory(panel, true); return true;
         case 'a': e.preventDefault(); ed.selectAll(); return true;
         case 'c': e.preventDefault(); ed.copySelection(false); return true;
         case 'x': e.preventDefault(); ed.copySelection(true); return true;
@@ -303,7 +303,7 @@ class App {
     }
 
     if (e.key === 'Delete' || e.key === 'Backspace') {
-      if (ed.selection.size) { e.preventDefault(); ed.deleteSelection(); this.markModified(); }
+      if (ed.selection.size) { e.preventDefault(); ed.deleteSelection(); }
       return true;
     }
     if (e.key === 'Escape') {
@@ -1610,6 +1610,7 @@ class App {
     if (tab.locked) {
       tab.locked = false;
       this.editor.locked = false;
+      this.annotLayer.syncLock();
       // Unlocking is an operation too; a board locked with unsaved changes
       // starts its idle wait again from here.
       this.noteActivity();
@@ -1627,6 +1628,7 @@ class App {
     tab.locked = true;
     if (this.workspace.active !== tab) { this.syncWorkspace(); return; }
     this.editor.locked = true;
+    this.annotLayer.syncLock();
     this.editor.cancelGesture();
     this.editor.setTool('select');
     // Nothing new can arrive now, so a countdown that was running has nothing
