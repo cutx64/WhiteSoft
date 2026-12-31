@@ -2,19 +2,19 @@
  * Application entry point: wires the editor, the UI and all document-level
  * commands: open, save, import PDF, insert image and export.
  */
-import { $, el, download, formatBytes, clamp, argbToRgba } from './util.js';
+import { $, el, download, formatBytes, clamp, argbToRgba, clone } from './util.js';
 import { Editor } from './editor.js';
+import { PdfManager } from './pdfmanager.js';
 import { Workspace, DocTab } from './workspace.js';
 import { UI } from './ui.js';
 import { InlineEditor } from './inlineeditor.js';
-import { SceneRenderer } from './render.js';
-import { encodePng } from './pngexport.js';
+import { SceneRenderer, elementPaintBounds, preparePageMath } from './render.js';
+import { encodeImageRaster, pngBlob } from './pngexport.js';
 import { Rect } from './geometry.js';
 import { scaleElement, rotateElement } from './elements.js';
 import {
   createDocument, createPage, openLocalNote, writeNoteToHandle, noteBlob,
-  importPdfAsPages, referencedResources, manifestFromDocument, LAYOUT_WIDTH,
-  planLocalCompaction, pageForDisk,
+  importPdfAsPages, referencedResources, planLocalCompaction,
 } from './document.js';
 import { T } from './elements.js';
 import { beautifySelection, fitSelectionToCurves } from './tools.js';
@@ -22,9 +22,9 @@ import { AnnotLayer } from './annot.js';
 import {
   getPref, setPref, autoSaveLabel, recentFiles, rememberFile, clearRecentFiles, relativeTime,
 } from './prefs.js';
-import { loadFflate, ZipReader } from './zipread.js';
+import { ZipReader } from './zipread.js';
 import {
-  handlesSupported, saveHandle, loadHandle, forgetHandle, forgetAllHandles, ensurePermission,
+  handlesSupported, pickDesktopFile, saveHandle, loadHandle, forgetHandle, forgetAllHandles, ensurePermission,
 } from './filehandles.js';
 
 class App {
@@ -48,14 +48,10 @@ class App {
     /** True while the window close is being sorted out, so it is asked once. */
     this.closing = false;
     // Auto-save is a machine-level preference, so it survives a reload.
-    this.autoSaveMinutes = Number(getPref('autoSaveMinutes', 0)) || 0;
-    // Ceiling for a board that is edited without pause: a save every
-    // `autoSaveMaxMinutes`, however long the user keeps working.
-    this.autoSaveMaxMinutes = Number(getPref('autoSaveMaxMinutes', 15)) || 15;
-    this.autoSaveTimer = null;        // idle countdown, restarted by every change
-    this.autoSaveMaxTimer = null;     // ceiling countdown
-    this.autoSaveMaxAt = null;        // when the ceiling fires
-    this.autoSaveDeadline = null;     // when the idle countdown fires
+    this.autoSaveMinutes = clamp(Number(getPref('autoSaveMinutes', 0)) || 0, 0, 30);
+    this.autoSaveTimer = null;        // the one idle countdown
+    this.autoSaveDeadline = null;     // when that countdown fires
+    this.lastActivityAt = 0;          // the last operation, of any kind
     this.editor.doc.name = '未命名白板';
     // The first board is a tab like any other, so the tab strip and the open
     // document list are never out of step.
@@ -83,11 +79,11 @@ class App {
   /* ---------------------------------------------------------------- *
    * Auto-save
    *
-   * Idle-triggered, not a fixed cadence: the timer restarts on every change,
-   * so a file is written once the board has been left alone for the configured
-   * stretch of time.  A ceiling is kept as well, so a board that is edited
-   * continuously is still saved every `autoSaveMaxMinutes` instead of waiting
-   * for a pause that may never come.
+   * Idle-triggered by *any* operation: pointer, key, wheel, input and edits all
+   * restart the one countdown.  When it runs out — the user has done nothing at
+   * all for the configured time — the open file is written if it has unsaved
+   * changes.  There is deliberately no ceiling: a board that is being worked on
+   * continuously is never written behind the user's back.
    * ---------------------------------------------------------------- */
 
   /** Idle period of the current setting, in milliseconds, 0 means off. */
@@ -95,42 +91,38 @@ class App {
     return Math.max(200, this.autoSaveMinutes * 60 * 1000);
   }
 
-  /** Ceiling of the current setting, in milliseconds. */
-  #maxMs() {
-    return Math.max(200, this.autoSaveMaxMinutes * 60 * 1000);
+  #clearAutoSaveTimer() {
+    if (this.autoSaveTimer) { clearTimeout(this.autoSaveTimer); this.autoSaveTimer = null; }
+    this.autoSaveDeadline = null;
   }
 
   /**
-   * (Re)arm both timers against the current setting.
+   * (Re)arm the idle countdown from the last operation.
    *
-   * The idle deadline is preserved when only the *setting* changed, so picking
-   * a new value from 设置 does not restart the countdown from that moment.
+   * The deadline is anchored to `lastActivityAt`, not to the moment this runs:
+   * finishing a save, changing the setting or flipping the lock must not hand
+   * the user a fresh window while nothing was touched.
    */
   rearmAutoSave() {
-    if (this.autoSaveTimer) { clearTimeout(this.autoSaveTimer); this.autoSaveTimer = null; }
-    if (this.autoSaveMaxTimer) { clearTimeout(this.autoSaveMaxTimer); this.autoSaveMaxTimer = null; }
-    if (!this.autoSaveMinutes) return;
-
-    const idleLeft = this.autoSaveDeadline ? Math.max(0, this.autoSaveDeadline - Date.now()) : this.#idleMs();
-    this.autoSaveDeadline = Date.now() + idleLeft;
-    this.autoSaveTimer = setTimeout(() => { this.autoSaveIdle(); }, idleLeft);
-
-    // The ceiling counts from the first change of the current dirty stretch, so
-    // it only exists while there is something waiting to be written.
-    if (this.modified) {
-      const maxAt = this.autoSaveMaxAt || (Date.now() + this.#maxMs());
-      this.autoSaveMaxAt = maxAt;
-      const left = Math.max(0, maxAt - Date.now());
-      this.autoSaveMaxTimer = setTimeout(() => { this.autoSaveIdle({ ceiling: true }); }, left);
-    }
+    this.#clearAutoSaveTimer();
+    if (!this.autoSaveMinutes || !this.modified || this.editor.locked || !this.#writableHandle() || this.saving) return;
+    const due = (this.lastActivityAt || Date.now()) + this.#idleMs();
+    this.autoSaveDeadline = due;
+    this.autoSaveTimer = setTimeout(() => {
+      this.autoSaveTimer = null;
+      this.autoSaveIdle().catch((err) => {
+        console.warn('自动保存失败', err);
+        this.syncAutoSaveState();
+      });
+    }, Math.max(0, due - Date.now()));
   }
 
   /** Change the idle interval and remember it; 0 turns auto-save off. */
   setAutoSave(minutes) {
-    this.autoSaveMinutes = Number(minutes) || 0;
+    this.autoSaveMinutes = clamp(Number(minutes) || 0, 0, 30);
     setPref('autoSaveMinutes', this.autoSaveMinutes);
-    this.autoSaveDeadline = null;
-    this.autoSaveMaxAt = null;
+    // Picking a value is itself an operation, so the new window starts now.
+    this.lastActivityAt = Date.now();
     this.rearmAutoSave();
     this.syncAutoSaveState();
     this.ui.toast(this.autoSaveMinutes
@@ -139,38 +131,43 @@ class App {
   }
 
   /**
-   * A change was made: restart the idle countdown.
-   *
-   * The countdown deliberately does *not* run while a save is in flight — an
-   * edit landing mid-write arms the next idle window instead, which is exactly
-   * what re-arms the timer in `save()`.
+   * An operation was made — any operation, not only an edit: restart the idle
+   * countdown.  A move, a key press or a wheel turn all call this; a clean board
+   * just records the moment and needs no timer.
    */
   noteActivity() {
-    if (!this.autoSaveMinutes) return;
-    this.autoSaveDeadline = Date.now() + this.#idleMs();
-    if (this.autoSaveTimer) clearTimeout(this.autoSaveTimer);
-    this.autoSaveTimer = setTimeout(() => { this.autoSaveIdle(); }, this.#idleMs());
-    if (!this.autoSaveMaxAt) this.autoSaveMaxAt = Date.now() + this.#maxMs();
-    if (!this.autoSaveMaxTimer) {
-      const left = Math.max(0, this.autoSaveMaxAt - Date.now());
-      this.autoSaveMaxTimer = setTimeout(() => { this.autoSaveIdle({ ceiling: true }); }, left);
+    this.lastActivityAt = Date.now();
+    if (this.autoSaveTimer) {
+      const next = this.lastActivityAt + this.#idleMs();
+      const changedMinute = Math.floor(next / 60000) !== Math.floor(this.autoSaveDeadline / 60000);
+      this.autoSaveDeadline = next;
+      if (changedMinute) this.ui.syncPageNav();
+    } else if (this.autoSaveMinutes && this.modified) {
+      this.rearmAutoSave();
     }
   }
 
-  /** The idle period, or the ceiling, elapsed. */
-  autoSaveIdle({ ceiling = false } = {}) {
-    const written = this.autoSaveNow();
-    // `save()` re-arms both timers by itself, and it is the only path that
-    // leaves the board clean.  Anything else — auto-save off, a save already
-    // running, or no file to write into — must leave a countdown behind, or the
-    // change would sit unwritten until the user happens to edit again.
-    if (!written) {
-      this.autoSaveDeadline = Date.now() + this.#idleMs();
-      this.autoSaveTimer = setTimeout(() => { this.autoSaveIdle(); }, this.#idleMs());
-      if (ceiling) {
-        this.autoSaveMaxAt = Date.now() + this.#maxMs();
-        this.autoSaveMaxTimer = setTimeout(() => { this.autoSaveIdle({ ceiling: true }); }, this.#maxMs());
-      }
+  /** The idle period elapsed with no operation at all. */
+  async autoSaveIdle() {
+    this.autoSaveTimer = null;
+    if (!this.autoSaveMinutes || !this.modified || this.editor.locked) {
+      this.autoSaveDeadline = null;
+      this.syncAutoSaveState();
+      return false;
+    }
+    // No file to write into yet: there is nothing to retry, next edit arms it.
+    if (!this.#writableHandle()) { this.autoSaveDeadline = null; this.syncAutoSaveState(); return false; }
+    // A write is already in flight; its `finally` settles the next countdown.
+    if (this.saving) { this.autoSaveDeadline = null; return false; }
+    // A timer may fire a hair early, or an operation may already have moved the
+    // window; in both cases there is simply a little time left to wait.
+    if (Date.now() < this.lastActivityAt + this.#idleMs()) { this.rearmAutoSave(); return false; }
+    const written = await this.autoSaveNow();
+    if (!written && this.autoSaveMinutes && this.modified && !this.editor.locked && !this.autoSaveTimer) {
+      // The write failed or was refused.  Try again after another quiet spell
+      // rather than spinning on the same already-expired deadline.
+      this.lastActivityAt = Date.now();
+      this.rearmAutoSave();
     }
     this.syncAutoSaveState();
     return written;
@@ -190,6 +187,7 @@ class App {
     // A locked board cannot gain changes, and a lock chosen with "直接锁定"
     // deliberately left the pending ones unwritten.
     if (this.editor.locked) return false;
+    if (this.editor.mode !== 'idle' || this.annotLayer.hasActiveGesture()) return false;
     if (!this.#writableHandle()) return false;
     return this.save({ auto: true, keepEditing: true });
   }
@@ -212,22 +210,29 @@ class App {
   }
 
   markModified() {
+    const tab = this.workspace.active;
+    if (!tab || tab.doc !== this.editor.doc) return;
+    tab.revision++;
+    tab.pristine = false;
+    this.ui.notePageEdit();
+    this.noteActivity();
     if (this.modified) return;
     this.modified = true;
-    this.#touchTab();
-    // A fresh dirty stretch: start the idle countdown and the ceiling now.
-    // Later edits in the same stretch are handled by noteActivity.
-    this.noteActivity();
+    tab.dirty = true;
+    this.syncWorkspace();
+    this.rearmAutoSave();
     this.syncAutoSaveState();
   }
 
-  markSaved() {
-    this.modified = false;
-    const tab = this.workspace?.active;
-    if (tab) { tab.dirty = false; this.ui?.syncTabs(); }
-    this.autoSaveDeadline = null;
-    this.autoSaveMaxAt = null;
-    this.syncAutoSaveState();
+  markSaved(tab = this.workspace.active, revision = tab?.revision) {
+    if (!tab || tab.revision !== revision) return;
+    tab.dirty = false;
+    if (this.workspace.active === tab) {
+      this.modified = false;
+      this.#clearAutoSaveTimer();
+      this.syncAutoSaveState();
+    }
+    this.syncWorkspace();
   }
 
   /* ---------------------------------------------------------------- *
@@ -237,25 +242,26 @@ class App {
     this.editor.onLockedAction = () => {
       this.ui.toast('这个文件已锁定，先按页面栏右侧的「锁定」解除', 'warn', 2600);
     };
-    this.editor.onContentChange = () => {
-      const wasClean = !this.modified;
-      this.markModified();
-      // Only a change made while the board was already dirty can move the
-      // countdown: an `onContentChange` that changed nothing, such as a
-      // gesture that ended where it started, must not keep pushing the save
-      // away.
-      if (!wasClean) this.noteActivity();
-    };
+    this.editor.onResourceError = (err) => this.ui.toast('图片读取失败：' + err.message, 'warn');
+    this.editor.onContentChange = () => this.markModified();
     window.addEventListener('resize', () => this.editor.resize());
-    window.addEventListener('beforeunload', (e) => {
-      if (!this.modified) return;
-      e.preventDefault();
-      e.returnValue = '';
-    });
     window.addEventListener('keydown', (e) => this.onKeyDown(e));
     window.addEventListener('keyup', (e) => {
       if (e.code === 'Space') { this.editor.spaceDown = false; this.editor.refreshCursor(); }
     });
+    // Auto-save is about *any* operation, not only edits: moving the pointer,
+    // turning the wheel, typing, touching and scrolling all restart the idle
+    // window.  Capture phase hears them before a handler can consume them.
+    const activity = () => this.noteActivity();
+    for (const type of [
+      'pointerover', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+      'mouseover', 'mousedown', 'mousemove', 'mouseup',
+      'keydown', 'keyup', 'wheel', 'scroll', 'touchstart', 'touchmove', 'touchend',
+      'input', 'change', 'click', 'contextmenu', 'compositionstart', 'compositionupdate',
+      'compositionend', 'dragstart', 'drop',
+    ]) {
+      window.addEventListener(type, activity, { capture: true, passive: true });
+    }
     const stage = $('.wb-stage');
     stage.addEventListener('dragover', (e) => { e.preventDefault(); stage.classList.add('dropping'); });
     stage.addEventListener('dragleave', () => stage.classList.remove('dropping'));
@@ -355,7 +361,13 @@ class App {
   }
 
   onKeyDown(e) {
+    if (e.defaultPrevented) return;
     const ed = this.editor;
+    if (e.key === 'Escape' && this.ui.dialogNode) {
+      e.preventDefault();
+      this.ui.closeDialog();
+      return;
+    }
     const tag = (e.target.tagName || '').toLowerCase();
     const typing = tag === 'input' || tag === 'textarea' || e.target.isContentEditable;
     const mod = e.ctrlKey || e.metaKey;
@@ -537,16 +549,19 @@ class App {
    * Clipboard / images
    * ---------------------------------------------------------------- */
   async onPaste(e) {
+    if (e.target?.closest?.('input, textarea, [contenteditable="true"]') || e.defaultPrevented) return;
+    const ed = this.annotLayer.keyTarget()?.ed || this.editor;
     const items = [...(e.clipboardData?.items || [])];
     const img = items.find((i) => i.type.startsWith('image/'));
     if (img) {
       e.preventDefault();
       const file = img.getAsFile();
-      if (file) await this.insertImageBlob(file);
+      if (file) await this.insertImageBlob(file, ed);
       return;
     }
-    if (this.editor.inline?.isEditing) return;
-    this.editor.paste();
+    if (ed.inline?.isEditing) return;
+    if (ed !== this.editor && !ed.clipboard) ed.clipboard = this.editor.clipboard;
+    await ed.paste();
   }
 
   pickImage() {
@@ -558,13 +573,20 @@ class App {
     this.ui.syncTools();
   }
 
-  async insertImageBlob(blob) {
-    const ed = this.editor;
-    const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+  async insertImageBlob(blob, ed = this.editor) {
+    if (ed.blockedByLock()) return;
+    const page = ed.page;
+    const resources = ed.resources;
+    const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
     const buf = new Uint8Array(await blob.arrayBuffer());
-    const fileName = ed.resources.addBytes(buf, ext);
-    await ed.resources.load(fileName);
-    const img = ed.resources.get(fileName);
+    if (ed._destroyed || ed.page !== page || ed.resources !== resources || ed.locked) return;
+    const fileName = resources.addBytes(buf, ext);
+    const img = await resources.load(fileName);
+    if (!img || ed._destroyed || ed.page !== page || ed.resources !== resources || ed.locked) {
+      resources.discardNewImage(fileName);
+      if (!img) this.ui.toast('无法读取这张图片', 'warn');
+      return;
+    }
     const maxW = (ed.view.w * 0.5) / ed.camera.zoom;
     const ratio = img && img.naturalWidth ? img.naturalHeight / img.naturalWidth : 0.6;
     const w = Math.min(maxW, img?.naturalWidth ? img.naturalWidth / 2 : maxW);
@@ -638,7 +660,21 @@ class App {
    */
   async pickLocalFile({ pdfOnly = false } = {}) {
     const accept = pdfOnly ? '.pdf,application/pdf' : '.note,.whiteboard,.pdf,application/pdf';
-    if (handlesSupported()) {
+    const desktopPick = pickDesktopFile(pdfOnly ? 'pdf' : 'open');
+    if (desktopPick) {
+      try {
+        const handle = await desktopPick;
+        if (handle === null) return;
+        if (handle) {
+          await this.#openPickedHandle(handle);
+          return;
+        }
+      } catch (err) {
+        this.ui.toast('打开失败：' + err.message, 'error', 6000);
+        return;
+      }
+    }
+    if (typeof window.showOpenFilePicker === 'function') {
       try {
         const [handle] = await window.showOpenFilePicker({
           multiple: false,
@@ -648,10 +684,7 @@ class App {
           }],
         });
         if (!handle) return;
-        const file = await handle.getFile();
-        const id = await saveHandle(`f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, handle);
-        if (/[.](pdf)$/i.test(file.name)) await this.importPdfFile(file, { handleId: id });
-        else await this.openLocalFile(file, { handleId: id, handle });
+        await this.#openPickedHandle(handle);
         return;
       } catch (err) {
         if (err?.name === 'AbortError') return;   // user cancelled the dialog
@@ -668,6 +701,13 @@ class App {
     };
     document.body.append(input);
     input.click();
+  }
+
+  async #openPickedHandle(handle) {
+    const file = await handle.getFile();
+    const id = await this.#rememberHandle(handle);
+    if (/\.pdf$/i.test(file.name)) await this.importPdfFile(file, { handleId: id });
+    else await this.openLocalFile(file, { handleId: id, handle });
   }
 
   /**
@@ -759,33 +799,34 @@ class App {
   async openLocalFile(file, { handleId = null, handle = null } = {}) {
     const name = file.name.toLowerCase();
     if (name.endsWith('.note') || name.endsWith('.whiteboard')) {
-      // A board opens in its own tab. Only the empty board the window starts
-      // with is reused, so the user never loses work they were looking at.
-      if (!this.workspace.slotForNewFile()) await this.newTab(file.name.replace(/\.(note|whiteboard)$/i, ''));
       const ui = this.ui;
-      const ed = this.editor;
+      const reusable = this.workspace.slotForNewFile();
+      const pdf = new PdfManager();
       try {
+        const existing = await this.#tabForHandle(handle);
+        if (existing) { this.activateTab(existing.id); return; }
         ui.progress(`正在读取 ${file.name} · ${formatBytes(file.size)}…`);
         const doc = await openLocalNote(file, { onProgress: (m) => ui.progress(m) });
-        ed.resources.setLocalArchive(doc.localArchive);
         if (doc.document?.fileName) {
           ui.progress('正在载入 PDF 背景…');
           const bytes = await doc.localArchive.read('Resources/Document/' + doc.document.fileName);
           if (bytes) {
             doc._pdfBytes = bytes;
-            await ed.pdf.open(bytes, 'local:' + file.name);
-          } else {
-            await ed.pdf.close();
+            await pdf.open(bytes);
           }
-        } else {
-          await ed.pdf.close();
         }
         // Keep the handle: it is what lets Ctrl+S overwrite this very file
         // instead of asking for a new name.
         doc.fileHandle = handle || null;
         doc.fileHandleId = handleId || null;
-        ed.setDocument(doc);
-        this.#afterOpen(doc, {
+        const openedMeanwhile = await this.#tabForHandle(handle);
+        if (openedMeanwhile) {
+          await pdf.close();
+          ui.progress('');
+          this.activateTab(openedMeanwhile.id);
+          return;
+        }
+        this.#showOpened(doc, reusable, pdf, {
           kind: 'note',
           source: 'local',
           name: file.name,
@@ -794,6 +835,7 @@ class App {
           handleId,
         });
       } catch (err) {
+        void pdf.close();
         ui.progress('');
         ui.toast('打开失败：' + err.message, 'error', 6000);
         console.error(err);
@@ -804,25 +846,53 @@ class App {
     this.ui.toast('不支持的文件类型', 'warn');
   }
 
-  /** Shared tail of "a document has been opened": title, status, recent list. */
-  #afterOpen(doc, recent, { silent = false } = {}) {
-    const ui = this.ui;
-    const tab = this.workspace?.active;
-    if (tab) {
-      tab.doc = doc;
-      tab.dirty = false;
-      tab.pristine = false;
-      tab.view = null;
+  async #tabForHandle(handle) {
+    if (!handle) return null;
+    for (const tab of this.workspace.tabs) {
+      const candidate = tab.doc.fileHandle;
+      if (candidate && await sameFile(handle, candidate)) return tab;
     }
-    ui.titleInput.value = doc.name;
-    this.markSaved();
+    return null;
+  }
+
+  async #rememberHandle(handle) {
+    for (const entry of recentFiles()) {
+      if (entry.name !== handle.name || !entry.handleId) continue;
+      const candidate = await loadHandle(entry.handleId);
+      if (candidate && await sameFile(handle, candidate)) return entry.handleId;
+    }
+    return saveHandle(`f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, handle);
+  }
+
+  #showOpened(doc, reusable, pdf, recent, { dirty = false } = {}) {
+    const ui = this.ui;
+    let tab;
+    this.#commitEditors();
+    if (reusable === this.workspace.active && reusable?.reusable) {
+      tab = reusable;
+      tab.doc = doc;
+      tab.view = null;
+      tab.locked = false;
+      tab.history.clear();
+      tab.resources.setLocalArchive(doc.localArchive);
+      this.workspace.show(tab);
+    } else {
+      tab = this.workspace.add(doc, { activate: false });
+      tab.resources.setLocalArchive(doc.localArchive);
+      this.workspace.activate(tab.id);
+    }
+    tab.pristine = false;
+    this.#usePdf(pdf);
+    this.modified = false;
+    if (dirty) this.markModified();
+    this.rearmAutoSave();
     ui.syncStatus();
     this.syncWorkspace();
     ui.pagesPanel.classList.add('hidden');
     ui.progress('');
     if (recent) rememberFile(recent);
-    ui.toast(`已打开 ${doc.name} · ${doc.pages.length} 张画纸${doc.document ? '，含 PDF 背景' : ''}`, 'ok');
-    if (!silent) ui.closeFlyout();
+    ui.toast(`${dirty ? '已导入' : '已打开'} ${doc.name} · ${doc.pages.length} 张画纸${doc.document ? '，含 PDF 背景' : ''}`, 'ok');
+    ui.closeFlyout();
   }
 
   /* ---------------------------------------------------------------- *
@@ -842,13 +912,13 @@ class App {
   async importPdfFile(file, { handleId = null } = {}) {
     const ui = this.ui;
     const ed = this.editor;
-    if (!(await this.confirmDiscard('导入 PDF'))) return;
+    const reusable = this.workspace.slotForNewFile();
+    const pdf = new PdfManager();
     try {
       ui.progress('正在解析 PDF …');
       const bytes = new Uint8Array(await file.arrayBuffer());
-      await ed.pdf.close();
-      await ed.pdf.open(bytes, 'local:' + file.name);
-      const doc = await importPdfAsPages(ed.pdf, {
+      await pdf.open(bytes);
+      const doc = await importPdfAsPages(pdf, {
         // The page is laid out one viewport width wide, so at 100 % zoom it
         // exactly fills the window; the board then opens at the default zoom.
         viewportWidth: Math.max(320, ed.view.w),
@@ -858,26 +928,16 @@ class App {
       // Keep the raw PDF so that "保存 .note" can embed it.
       doc._pdfBytes = bytes;
       doc.name = file.name.replace(/\.pdf$/i, '');
-      ed.resources.setNote();
-      ed.resources.clear();
-      ed.pdf.docKey = 'local:' + file.name;
-      ed.setDocument(doc);
-      ui.titleInput.value = doc.name;
-      this.markModified();
-      ui.syncStatus();
-      ui.progress('');
-      // Remember *where* the PDF came from, a file handle when the browser
-      // supports them, instead of keeping a second copy of it.
-      rememberFile({
+      this.#showOpened(doc, reusable, pdf, {
         name: file.name,
         kind: 'pdf',
         source: 'local',
         size: file.size || 0,
         lastModified: file.lastModified || 0,
         handleId,
-      });
-      ui.toast(`已导入 ${doc.pages.length} 页 PDF，每页对应一张画纸`, 'ok');
+      }, { dirty: true });
     } catch (err) {
+      void pdf.close();
       ui.progress('');
       ui.toast('PDF 导入失败：' + err.message, 'error', 6000);
       console.error(err);
@@ -900,36 +960,45 @@ class App {
    *   `auto` tags the toast as an automatic save; `keepEditing` leaves the
    *   inline text editor open, auto-save must not pull it away.
    */
-  async save({ auto = false, keepEditing = false } = {}) {
-    const doc = this.editor.doc;
-    if (doc.fileHandle && await ensurePermission(doc.fileHandle, 'readwrite')) {
-      return this.#writeToHandle(doc.fileHandle, { auto, keepEditing });
+  async save({ auto = false, keepEditing = false, tab = this.workspace.active } = {}) {
+    if (!tab || this.saving) return false;
+    const doc = tab.doc;
+    let allowed = false;
+    if (doc.fileHandle) {
+      try {
+        allowed = auto && doc.fileHandle.queryPermission
+          ? (await doc.fileHandle.queryPermission({ mode: 'readwrite' })) === 'granted'
+          : await ensurePermission(doc.fileHandle, 'readwrite');
+      } catch (err) {
+        console.warn('无法确认文件写入权限', err);
+      }
+    }
+    if (allowed) {
+      return this.#writeToHandle(doc.fileHandle, { auto, keepEditing, tab });
     }
     if (auto) return false;
     if (doc.localFile) {
       this.ui.toast('这个浏览器不能写回本地文件，已改为「另存为」', 'warn', 4200);
     }
-    return this.saveAs();
+    return this.saveAs(tab);
   }
 
   /**
    * Write the board into `handle`, which is Ctrl+S on a picked file or the
    * location chosen in 另存为, both being the same operation.
    */
-  async #writeToHandle(handle, { auto = false, keepEditing = false, adopt = false } = {}) {
-    const ed = this.editor;
-    const doc = ed.doc;
-    if (this.saving) return false;
+  async #writeToHandle(handle, { auto = false, keepEditing = false, adopt = false, tab }) {
+    if (this.saving || !this.workspace.tabs.includes(tab)) return false;
+    const { doc, resources } = tab;
     const ui = this.ui;
     this.saving = true;
     try {
       ui.progress('正在写回 ' + (handle.name || '文件') + ' …');
-      if (ed.inline?.isEditing && !auto && !keepEditing) ed.inline.commit(true);
-      const newFiles = ed.resources.newFilesBytes();
-      if (doc._pdfBytes && doc.document?.fileName) {
-        newFiles['Resources/Document/' + doc.document.fileName] = doc._pdfBytes;
-      }
-      const out = await writeNoteToHandle(doc, handle, { newFiles });
+      if (this.workspace.active === tab && !auto && !keepEditing) this.#commitEditors();
+      const revision = tab.revision;
+      const savedName = adopt ? (handle.name || '未命名白板.note').replace(/\.note$/i, '') : doc.name;
+      const newFiles = resources.newFilesBytes();
+      const out = await writeNoteToHandle(doc, handle, { newFiles, name: savedName });
       // This handle now *is* the board: Ctrl+S, autosave and compaction keep
       // using it, and the archive snapshot is refreshed because the file on
       // disk just changed, a stale reader would resurrect dropped entries.
@@ -937,20 +1006,19 @@ class App {
       try {
         const fresh = await ZipReader.open(await handle.getFile());
         doc.localArchive = fresh;
-        ed.resources.swapArchive(fresh);
+        resources.swapArchive(fresh);
       } catch { /* keep the previous snapshot */ }
       if (adopt) {
         const name = handle.name || '未命名白板.note';
-        doc.name = name.replace(/\.note$/i, '');
+        if (tab.revision === revision) doc.name = savedName;
         doc.localFile = { name, size: out.bytes, lastModified: Date.now() };
-        doc.fileHandleId = await saveHandle(`f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, handle);
-        ui.titleInput.value = doc.name;
+        doc.fileHandleId = await this.#rememberHandle(handle);
         rememberFile({
           kind: 'note', source: 'local', name, size: out.bytes,
           lastModified: Date.now(), handleId: doc.fileHandleId,
         });
       }
-      this.markSaved();
+      this.markSaved(tab, revision);
       ui.progress('');
       ui.toast(`${auto ? '已自动保存到' : '已保存'} ${out.target} · ${formatBytes(out.bytes)}${adopt ? '' : '，就地覆盖原文件'}`, 'ok', auto ? 1800 : 2800);
       ui.syncStatus();
@@ -965,9 +1033,11 @@ class App {
       // without re-arming anything, a write was in flight.  Settle the next
       // countdown here: a full idle window if the board is dirty again, and
       // nothing at all when the file on disk is up to date.
-      this.autoSaveDeadline = null;
-      this.autoSaveMaxAt = null;
-      if (this.modified) this.rearmAutoSave();
+      // The window starts when the write settles: a failed write must not spin
+      // on an already expired deadline, and a successful one leaves the user a
+      // quiet spell before the next write.
+      if (this.modified) this.lastActivityAt = Date.now();
+      this.rearmAutoSave();
       this.syncAutoSaveState();
     }
   }
@@ -977,12 +1047,22 @@ class App {
    * otherwise hand the user a downloaded copy.  Both leave the open board
    * bound to whatever was written, so the next Ctrl+S behaves as expected.
    */
-  async saveAs() {
-    const ed = this.editor;
-    const doc = ed.doc;
+  async saveAs(tab = this.workspace.active) {
+    if (!tab || this.saving) return false;
+    const { doc, resources } = tab;
     const suggested = `${doc.name || '未命名白板'}.note`;
-    if (typeof window.showSaveFilePicker === 'function') {
-      let handle;
+    let handle;
+    const desktopPick = pickDesktopFile('save', suggested);
+    if (desktopPick) {
+      try {
+        handle = await desktopPick;
+        if (handle === null) return false;
+      } catch (err) {
+        this.ui.toast('另存为失败：' + err.message, 'error', 6000);
+        return false;
+      }
+    }
+    if (!handle && typeof window.showSaveFilePicker === 'function') {
       try {
         handle = await window.showSaveFilePicker({
           suggestedName: suggested,
@@ -992,22 +1072,27 @@ class App {
         if (err?.name === 'AbortError') return false;
         console.warn('showSaveFilePicker 不可用，改为下载副本', err);
       }
-      if (handle) return this.#writeToHandle(handle, { adopt: true });
+    }
+    if (handle) {
+      const existing = await this.#tabForHandle(handle);
+      if (existing && existing !== tab) {
+        this.ui.toast('该文件已在另一个标签中打开，请选择别的文件名', 'warn');
+        return false;
+      }
+      return this.#writeToHandle(handle, { adopt: true, tab });
     }
     // No writable file system access: build the archive and download it.
     const ui = this.ui;
-    if (this.saving) return false;
+    if (this.saving || !this.workspace.tabs.includes(tab)) return false;
     this.saving = true;
     ui.progress('正在打包 ' + suggested + ' …');
     try {
-      if (ed.inline?.isEditing) ed.inline.commit(true);
-      const newFiles = ed.resources.newFilesBytes();
-      if (doc._pdfBytes && doc.document?.fileName) {
-        newFiles['Resources/Document/' + doc.document.fileName] = doc._pdfBytes;
-      }
+      if (this.workspace.active === tab) this.#commitEditors();
+      const revision = tab.revision;
+      const newFiles = resources.newFilesBytes();
       const blob = await noteBlob(doc, { newFiles });
       download(blob, suggested, 'application/x-note');
-      this.markSaved();
+      this.markSaved(tab, revision);
       ui.progress('');
       ui.toast(`已下载 ${suggested}：这个浏览器不能直接写回原文件`, 'ok', 4200);
       return true;
@@ -1017,9 +1102,8 @@ class App {
       return false;
     } finally {
       this.saving = false;
-      this.autoSaveDeadline = null;
-      this.autoSaveMaxAt = null;
-      if (this.modified) this.rearmAutoSave();
+      if (this.modified) this.lastActivityAt = Date.now();
+      this.rearmAutoSave();
       this.syncAutoSaveState();
     }
   }
@@ -1049,7 +1133,10 @@ class App {
     }
     // Compact what is on disk, so the preview matches the result: unsaved edits
     // would otherwise still be counted as references.
-    if (this.modified && !(await this.save())) return false;
+    const tab = this.workspace.active;
+    if (tab.dirty && !(await this.save({ tab }))) return false;
+    if (tab.dirty || this.workspace.active !== tab) return false;
+    const revision = tab.revision;
 
     ui.progress('正在检查可清理的资源 …');
     let plan;
@@ -1098,7 +1185,7 @@ class App {
           class: 'wb-primary', type: 'button', text: '开始压缩',
           onclick: async () => {
             dlg.close();
-            await this.#runCompaction(plan);
+            await this.#runCompaction(plan, tab, revision);
           },
         }),
       ],
@@ -1132,10 +1219,14 @@ class App {
     };
   }
 
-  async #runCompaction(plan) {
-    const ed = this.editor;
-    const doc = ed.doc;
+  async #runCompaction(plan, tab, revision) {
+    const { doc, resources } = tab;
     const ui = this.ui;
+    if (this.saving || !this.workspace.tabs.includes(tab) || tab.revision !== revision) {
+      ui.toast('白板已变更，请重新检查可清理的资源', 'warn');
+      return;
+    }
+    this.saving = true;
     const file = doc.fileHandle?.name || '本地文件';
     ui.progress('正在压缩 ' + file + ' …');
     try {
@@ -1144,14 +1235,14 @@ class App {
       // pasted and then deleted must not be resurrected by a compaction.
       const keep = new Set(referencedResources(doc));
       const newFiles = {};
-      for (const [name, bytes] of Object.entries(ed.resources.newFilesBytes())) {
+      for (const [name, bytes] of Object.entries(resources.newFilesBytes())) {
         if (keep.has(name)) newFiles[name] = bytes;
       }
       const out = await writeNoteToHandle(doc, doc.fileHandle, { newFiles, drop, recompress: true });
       try {
         const fresh = await ZipReader.open(await doc.fileHandle.getFile());
         doc.localArchive = fresh;
-        ed.resources.swapArchive(fresh);
+        resources.swapArchive(fresh);
       } catch { /* keep the previous snapshot */ }
       ui.progress('');
       ui.toast(`已压缩 ${file}：${plan.removed.length ? `删除 ${plan.removed.length} 个未引用的资源，` : ''}`
@@ -1161,6 +1252,10 @@ class App {
     } catch (err) {
       ui.progress('');
       ui.toast('压缩失败：' + err.message, 'error', 6000);
+    } finally {
+      this.saving = false;
+      this.rearmAutoSave();
+      this.syncAutoSaveState();
     }
   }
 
@@ -1170,12 +1265,11 @@ class App {
 
   /** New blank board in a new tab. Nothing is discarded. */
   async newTab(name = '未命名白板') {
-    const ed = this.editor;
     const doc = createDocument();
     doc.name = name;
-    ed.pdf.close();
+    this.#commitEditors();
     const tab = this.workspace.add(doc);
-    this.ui.titleInput.value = doc.name;
+    this.#usePdf(new PdfManager());
     this.markSaved();
     this.syncWorkspace();
     tab.pristine = false;
@@ -1185,6 +1279,7 @@ class App {
   /** Show a tab. The board that is leaving records its own view first. */
   activateTab(id) {
     if (this.workspace.activeId === id) return;
+    this.#commitEditors();
     this.workspace.activate(id);
     const tab = this.workspace.active;
     if (tab) {
@@ -1196,42 +1291,38 @@ class App {
     this.ui.closeFlyout();
     this.ui.syncStatus();
     this.syncWorkspace();
+    this.rearmAutoSave();
   }
 
-  /**
-   * Reactivate the PDF layer of the board that was just switched to.
-   *
-   * The swap is announced to the editor first: while it runs, the renderer must
-   * not start a raster against the document that is being destroyed.  A render
-   * asked for on a destroyed document never settles, and the load flag it left
-   * behind kept every later attempt from running — which is how a board that
-   * had been shown first lost its backdrop for good once a second board with a
-   * PDF was opened.
-   */
-  #restorePdf(tab) {
+  #commitEditors() {
+    if (this.editor.mode !== 'idle') this.editor.cancelGesture();
+    this.editor.commitInlineEditor();
+    this.annotLayer.commitEditors();
+  }
+
+  #usePdf(pdf) {
     const ed = this.editor;
-    const stillActive = () => this.editor === ed && ed.doc === tab.doc;
-    ed._pdfSwapping = true;
-    ed.pdf.close()
+    const previous = ed.pdf;
+    ed.pdf = pdf;
+    if (previous !== this.exporting?.pdf) void previous.close();
+    ed._pdfPages = null;
+    ed._pdfKey = null;
+    ed._pdfRequest = null;
+    ed.invalidate();
+  }
+
+  #restorePdf(tab) {
+    const pdf = new PdfManager();
+    this.#usePdf(pdf);
+    if (!tab.doc._pdfBytes) return;
+    pdf.ready = pdf.open(tab.doc._pdfBytes)
       .then(() => {
-        const bytes = tab.doc._pdfBytes;
-        if (!bytes || !stillActive()) return null;
-        return ed.pdf.open(bytes, 'board:' + tab.id);
+        if (this.editor.pdf !== pdf) return;
+        this.editor.invalidate();
+        this.ui.invalidateThumbs({ refresh: true });
       })
-      .then((opened) => {
-        ed._pdfSwapping = false;
-        if (!stillActive()) return;
-        if (opened) {
-          ed._pdfPages = null;
-          ed._pdfKey = null;
-        }
-        ed.invalidate();
-        ed.syncPdf();
-        ed.requestRender();
-      })
-      .catch(() => {
-        ed._pdfSwapping = false;
-        if (stillActive()) { ed.invalidate(); ed.requestRender(); }
+      .catch((err) => {
+        if (this.editor.pdf === pdf) this.ui.toast('PDF 背景无法载入：' + err.message, 'warn');
       });
   }
 
@@ -1239,13 +1330,13 @@ class App {
   async closeTab(id) {
     const tab = this.workspace.list().find((t) => t.id === id);
     if (!tab) return;
+    if (this.workspace.active === tab) this.#commitEditors();
     if (tab.dirty) {
-      this.workspace.activeId = id;
-      const ok = await this.confirmDiscard('关闭这个白板');
-      if (!ok) { this.workspace.activate(id); return; }
+      const ok = await this.confirmDiscard('关闭这个白板', tab);
+      if (!ok) return;
     }
     const wasActive = this.workspace.activeId === id;
-    this.workspace.close(id);
+    this.workspace.close(id, { retainResources: this.exporting?.tab === tab });
     if (this.workspace.count === 0) {
       await this.newTab();
       return;
@@ -1258,26 +1349,18 @@ class App {
     }
     this.ui.syncStatus();
     this.syncWorkspace();
+    this.rearmAutoSave();
   }
 
   closeActiveTab() { return this.closeTab(this.workspace.activeId); }
 
-  /** Repaint the tab strip and the window title from the workspace. */
   syncWorkspace() {
     const tab = this.workspace?.active;
     this.ui.syncTabs();
-    if (tab) {
-      this.ui.titleInput.value = tab.name;
-      this.ui.saveState.textContent = tab.dirty ? '未保存的更改' : '';
-      document.title = `${tab.dirty ? '● ' : ''}${tab.name} — WhiteSoft`;
-    }
-  }
-
-  /** The board that is on screen, kept in sync whenever an edit lands. */
-  #touchTab() {
-    const tab = this.workspace?.active;
     if (!tab) return;
-    if (!tab.dirty) { tab.dirty = true; this.ui.syncTabs(); }
+    this.ui.titleInput.value = tab.name;
+    this.ui.saveState.textContent = tab.dirty ? '未保存的更改' : '';
+    document.title = `${tab.dirty ? '● ' : ''}${tab.name} — WhiteSoft`;
   }
 
   async newDocument() {
@@ -1295,13 +1378,22 @@ class App {
    * the canvas to the world rectangle and draw the page at the export scale
    * inside it, so everything past the first 1/scale of the page was cut off.
    */
-  #pagePaintOptions(ed, page, b, pad, scale, pdfPages) {
+  async #pagePaintOptions(source, page, b, pad, scale) {
+    const { resources, pdf, doc, background } = source;
+    const [images, pdfPages, mathImages] = await Promise.all([
+      resources.loadForPage(page), this.#pagePdfPages(pdf, page, scale), preparePageMath(page, scale),
+    ]);
     return {
       page,
+      direct: true,
       dpr: 1,
-      images: ed.resources.images,
-      backgroundColor: argbToRgba(ed.doc.backgroundColor || '#FFFFFFFF'),
-      background: { ...ed.background, _zoom: scale },
+      images,
+      mathImages,
+      paintBounds: page.elements.filter((element) => !element.hidden).map((element) => ({
+        element, bounds: element.type === T.TEXT && !element.fill ? null : elementPaintBounds(element),
+      })),
+      backgroundColor: argbToRgba(doc.backgroundColor || '#FFFFFFFF'),
+      background: { ...background, _zoom: scale },
       pdfPages,
       live: null,
       overlay: null,
@@ -1311,23 +1403,25 @@ class App {
   }
 
   /** PDF bitmaps for a page, rendered at the export scale once per export. */
-  async #pagePdfPages(ed, page, scale) {
-    const pdfPages = (page.pdfPages || []).map((p) => ({ ...p }));
-    if (!pdfPages.length || !ed.pdf.isOpen) return pdfPages;
+  async #pagePdfPages(pdf, page, scale) {
+    const pdfPages = page.pdfPages || [];
+    if (!pdfPages.length) return pdfPages;
+    await pdf.ready;
+    if (!pdf.isOpen) return pdfPages;
     // The backdrop is rasterised once for the whole page, so on a large export
     // it would be enormous on its own; it is capped and stretched instead,
     // which costs a little sharpness and keeps the export possible.
     let widest = 1;
     for (const p of pdfPages) widest = Math.max(widest, Rect.parse(p.bounds).w || 1);
     const zoom = Math.min(scale, 8192 / widest);
-    return ed.pdf.bitmapsFor(pdfPages, zoom, 1);
+    return pdf.bitmapsFor(pdfPages, zoom, 1);
   }
 
   async renderPageBitmap(index, scale = 2) {
-    const ed = this.editor;
-    const page = ed.doc.pages[index];
+    const source = this.editor;
+    const page = source.doc.pages[index];
     if (!page) return null;
-    const b = pageBounds(ed, page);
+    const b = pageBounds(page);
     const pad = 24;
     // A single canvas cannot be arbitrarily large, so the scale gives way
     // instead of the export failing.  The tiled PNG writer has no such limit.
@@ -1336,103 +1430,154 @@ class App {
     let s = scale;
     s = Math.min(s, maxSide / Math.max(b.w + pad * 2, 1), maxSide / Math.max(b.h + pad * 2, 1));
     s = Math.min(s, Math.sqrt(maxPixels / Math.max((b.w + pad * 2) * (b.h + pad * 2), 1)));
-    s = Math.max(s, 0.05);
-    const w = Math.max(1, Math.ceil((b.w + pad * 2) * s));
-    const h = Math.max(1, Math.ceil((b.h + pad * 2) * s));
+    const w = Math.max(1, Math.floor((b.w + pad * 2) * s));
+    const h = Math.max(1, Math.floor((b.h + pad * 2) * s));
     const canvas = document.createElement('canvas');
-    canvas.width = w; canvas.height = h;
     const renderer = new SceneRenderer(canvas);
-    const opts = this.#pagePaintOptions(ed, page, b, pad, s, await this.#pagePdfPages(ed, page, s));
+    const opts = await this.#pagePaintOptions(source, page, b, pad, s);
     renderer.render({
       ...opts,
       view: { w, h },
-      version: Math.random(),
     });
     return canvas;
   }
 
+  /**
+   * The "导出为图片" pipeline, without the download: paint a page in tiles and
+   * encode it as a PNG.  PNG export hands the result to the browser; PDF export
+   * asks for RGB instead of RGBA, because the PNG's compressed stream is then a
+   * PDF image XObject as it stands.
+   */
+  async encodePagePng(index, options = {}) {
+    const raster = await this.#encodePageRaster(this.editor, index, options);
+    return { blob: pngBlob(raster), width: raster.width, height: raster.height };
+  }
+
+  async #encodePageRaster(source, index, { channels = 4, onProgress = null } = {}) {
+    const page = source.doc.pages[index];
+    if (!page) throw new Error('没有这一页');
+    const b = pageBounds(page);
+    const pad = 24;
+    const worldW = b.w + pad * 2;
+    const worldH = b.h + pad * 2;
+    // Exported at 2 device pixels per world unit, which is what the old
+    // fixed-scale export did, and backed off only when the file would get
+    // unreasonable.  Everything is painted in tiles, so the canvas limit
+    // stops mattering; the bounds below are about memory and viewer support.
+    const maxSide = 16384;
+    const maxPixels = 240e6;
+    const scale = Math.min(2, maxSide / worldW, maxSide / worldH, Math.sqrt(maxPixels / (worldW * worldH)));
+    const width = Math.max(1, Math.floor(worldW * scale));
+    const height = Math.max(1, Math.floor(worldH * scale));
+    const opts = await this.#pagePaintOptions(source, page, b, pad, scale);
+
+    const canvas = document.createElement('canvas');
+    canvas.getContext('2d', { willReadFrequently: true });
+    const renderer = new SceneRenderer(canvas);
+    const paint = (sx, sy, sw, sh) => {
+      renderer.render({
+        ...opts,
+        opaque: channels === 3,
+        camera: { x: opts.camera.x + sx / scale, y: opts.camera.y + sy / scale, zoom: scale },
+        view: { w: sw, h: sh },
+      });
+      return canvas;
+    };
+
+    try {
+      return await encodeImageRaster({ width, height, paint, channels, onProgress });
+    } finally {
+      canvas.width = canvas.height = 0;
+    }
+  }
+
+  #beginExport({ currentPageOnly = false } = {}) {
+    if (this.exporting) return null;
+    this.#commitEditors();
+    const { doc, resources, pdf, background, pageIndex } = this.editor;
+    const pages = currentPageOnly ? [] : clone(doc.pages);
+    if (currentPageOnly) pages[pageIndex] = clone(doc.pages[pageIndex]);
+    this.exporting = {
+      tab: this.workspace.active, doc: { ...doc, pages },
+      resources, pdf, background: { ...background }, pageIndex,
+    };
+    return this.exporting;
+  }
+
+  #finishExport(source) {
+    this.exporting = null;
+    if (source.pdf !== this.editor.pdf) void source.pdf.close();
+    if (!this.workspace.tabs.includes(source.tab)) source.resources.clear();
+    this.ui.progress('');
+  }
+
   async exportPng() {
     const ui = this.ui;
-    const ed = this.editor;
-    const index = ed.pageIndex;
-    const page = ed.doc.pages[index];
-    if (!page) return;
+    const source = this.#beginExport({ currentPageOnly: true });
+    if (!source) return;
+    const index = source.pageIndex;
     try {
-      ui.progress('正在导出 PNG …');
-      const b = pageBounds(ed, page);
-      const pad = 24;
-      const worldW = b.w + pad * 2;
-      const worldH = b.h + pad * 2;
-      // Exported at 2 device pixels per world unit, which is what the old
-      // fixed-scale export did, and backed off only when the file would get
-      // unreasonable.  Everything is painted in tiles, so the canvas limit
-      // stops mattering; the bounds below are about memory and viewer support.
-      const maxSide = 16384;
-      const maxPixels = 240e6;
-      let scale = 2;
-      scale = Math.min(scale, maxSide / Math.max(worldW, 1), maxSide / Math.max(worldH, 1));
-      scale = Math.min(scale, Math.sqrt(maxPixels / Math.max(worldW * worldH, 1)));
-      scale = Math.max(scale, 0.05);
-      const width = Math.max(1, Math.ceil(worldW * scale));
-      const height = Math.max(1, Math.ceil(worldH * scale));
-      const pdfPages = await this.#pagePdfPages(ed, page, scale);
-      const opts = this.#pagePaintOptions(ed, page, b, pad, scale, pdfPages);
-
-      const canvas = document.createElement('canvas');
-      const renderer = new SceneRenderer(canvas);
-      const paint = async (sx, sy, sw, sh) => {
-        canvas.width = sw;
-        canvas.height = sh;
-        renderer.render({
-          ...opts,
-          camera: { x: opts.camera.x + sx / scale, y: opts.camera.y + sy / scale, zoom: scale },
-          view: { w: sw, h: sh },
-          version: Math.random(),
-        });
-        return canvas;
-      };
-
-      const blob = await encodePng({
-        width,
-        height,
-        paint,
-        onProgress: (done, total) => ui.progress(`正在导出 PNG … ${Math.round((done / total) * 100)}%`),
+      ui.progress('正在导出 PNG … 0%', 0);
+      const raster = await this.#encodePageRaster(source, index, {
+        onProgress: (done, total) => {
+          const ratio = done / total;
+          ui.progress(`正在导出 PNG … ${Math.round(ratio * 100)}%`, ratio);
+        },
       });
-      download(blob, `${ed.doc.name}-p${index + 1}.png`, 'image/png');
-      ui.progress('');
-      ui.toast(`PNG 已导出 · ${width} × ${height}`, 'ok');
+      download(pngBlob(raster), `${source.doc.name}-p${index + 1}.png`);
+      ui.toast(`PNG 已导出 · ${raster.width} × ${raster.height}`, 'ok');
     } catch (err) {
-      ui.progress('');
       ui.toast('导出失败：' + err.message, 'error');
+    } finally {
+      this.#finishExport(source);
     }
   }
 
   async exportPdf() {
     const ui = this.ui;
-    const ed = this.editor;
+    const source = this.#beginExport();
+    if (!source) return;
+    const pageCount = source.doc.pages.length;
     try {
       const pages = [];
-      for (let i = 0; i < ed.doc.pages.length; i++) {
-        ui.progress(`正在导出 PDF … ${i + 1}/${ed.doc.pages.length}`);
-        const canvas = await this.renderPageBitmap(i, 1.6);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
-        const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-        pages.push({ jpeg: b64, w: canvas.width, h: canvas.height });
-        if (i > 400) { ui.toast('页面过多，已导出前 400 页', 'warn'); break; }
+      // Pages are painted first (the same tiled PNG pipeline as "导出为图片"),
+      // taking the larger share of the bar; assembling the PDF is the rest.
+      const rasterShare = 0.85;
+      for (let i = 0; i < pageCount; i++) {
+        const pageRatio = (done, total) => {
+          const fraction = done / total;
+          return ((i + fraction) / pageCount) * rasterShare;
+        };
+        ui.progress(`正在导出 PDF · 第 ${i + 1}/${pageCount} 页 · 0%`, pageRatio(0, 1));
+        const raster = await this.#encodePageRaster(source, i, {
+          channels: 3,
+          onProgress: (done, total) => {
+            const fraction = done / total;
+            ui.progress(`正在导出 PDF · 第 ${i + 1}/${pageCount} 页 · ${Math.round(fraction * 100)}%`,
+              pageRatio(done, total));
+          },
+        });
+        pages.push(raster);
       }
-      ui.progress('正在写出 PDF …');
-      const bytes = buildPdf(pages);
-      download(new Blob([bytes], { type: 'application/pdf' }), `${ed.doc.name}.pdf`);
-      ui.progress('');
-      ui.toast('PDF 已导出', 'ok');
+      const blob = await buildPdf(pages, {
+        onProgress: (done, total) => {
+          const fraction = done / total;
+          ui.progress(`正在合成 PDF … ${done}/${total} 页 · ${Math.round(fraction * 100)}%`,
+            rasterShare + (1 - rasterShare) * fraction);
+        },
+      });
+      download(blob, `${source.doc.name}.pdf`);
+      ui.toast(`PDF 已导出 · ${pageCount} 页`, 'ok');
     } catch (err) {
-      ui.progress('');
       ui.toast('导出失败：' + err.message, 'error', 5000);
+    } finally {
+      this.#finishExport(source);
     }
   }
 
   undo() {
     if (this.editor.blockedByLock()) return;
+    this.editor.commitInlineEditor();
     const l = this.editor.history.undo();
     if (l) this.ui.toast('撤销：' + l, 'info', 1200);
     this.ui.syncStatus();
@@ -1440,6 +1585,7 @@ class App {
 
   redo() {
     if (this.editor.blockedByLock()) return;
+    this.editor.commitInlineEditor();
     const l = this.editor.history.redo();
     if (l) this.ui.toast('重做：' + l, 'info', 1200);
     this.ui.syncStatus();
@@ -1464,22 +1610,28 @@ class App {
     if (tab.locked) {
       tab.locked = false;
       this.editor.locked = false;
+      // Unlocking is an operation too; a board locked with unsaved changes
+      // starts its idle wait again from here.
+      this.noteActivity();
       ui.toast('已解除锁定，可以继续修改', 'ok', 2000);
       this.syncWorkspace();
       return;
     }
+    this.#commitEditors();
     if (tab.dirty) {
       const answer = await this.#askSaveBeforeLock();
       if (answer === 'cancel') return;
-      if (answer === 'save' && !(await this.save())) return;
+      if (answer === 'save' && (!(await this.save({ tab })) || tab.dirty)) return;
     }
+    if (!this.workspace.tabs.includes(tab)) return;
     tab.locked = true;
+    if (this.workspace.active !== tab) { this.syncWorkspace(); return; }
     this.editor.locked = true;
-    this.editor.currentTool?.cancel?.(this.editor);
+    this.editor.cancelGesture();
     this.editor.setTool('select');
     // Nothing new can arrive now, so a countdown that was running has nothing
     // left to write.
-    this.autoSaveDeadline = null;
+    this.#clearAutoSaveTimer();
     ui.toast('已锁定：这个文件现在只能看，再按一次「锁定」解除', 'ok', 3000);
     this.syncWorkspace();
   }
@@ -1564,9 +1716,10 @@ class App {
 
   unlockAll() {
     const ed = this.editor;
+    if (ed.blockedByLock()) return 0;
     const locked = ed.page.elements.filter((e) => e.locked);
     if (!locked.length) { this.ui.toast('当前画纸没有锁定的对象', 'info', 1600); return 0; }
-    const before = ed.snapshot();
+    const before = ed.snapshot(locked);
     for (const e of locked) delete e.locked;
     ed.commitSnapshot(before, '解锁全部');
     this.ui.toast(`已解锁 ${locked.length} 个对象`, 'ok');
@@ -1611,6 +1764,7 @@ class App {
       // Tell the shell the question arrived, so it stops waiting and the user
       // may take as long as they like over the answer.
       try { window.whitesoftHold?.(); } catch { /* older shell */ }
+      this.#commitEditors();
       const dirty = this.workspace.tabs.filter((tab) => tab.dirty);
       if (!dirty.length) { this.#closeWindow(); return; }
       const answer = await this.#askSaveOnClose(dirty);
@@ -1619,7 +1773,7 @@ class App {
       this.#closeWindow();
     } catch (err) {
       console.error(err);
-      this.#closeWindow();
+      this.ui.toast('关闭前保存失败：' + err.message, 'error');
     } finally {
       this.closing = false;
     }
@@ -1630,14 +1784,13 @@ class App {
     const back = this.workspace.activeId;
     for (const tab of tabs) {
       if (!tab.dirty) continue;
-      if (tab.id !== this.workspace.activeId) this.activateTab(tab.id);
-      const ok = await this.save();
-      if (!ok) {
-        if (back && this.workspace.tabs.some((tab2) => tab2.id === back)) this.activateTab(back);
+      this.activateTab(tab.id);
+      if (!(await this.save({ tab })) || tab.dirty) {
+        if (this.workspace.tabs.some((open) => open.id === back)) this.activateTab(back);
         return false;
       }
     }
-    return true;
+    return !this.workspace.tabs.some((tab) => tab.dirty);
   }
 
   /**
@@ -1696,9 +1849,9 @@ class App {
    * Ask before throwing away unsaved work.
    * Resolves true when it is safe to continue, false when the user cancels.
    */
-  async confirmDiscard(action = '继续') {
-    if (!this.modified) return true;
-    const name = this.editor.doc.name || '未命名白板';
+  async confirmDiscard(action = '继续', tab = this.workspace.active) {
+    if (!tab?.dirty) return true;
+    const { doc, name } = tab;
     return new Promise((resolve) => {
       let settled = false;
       const finish = (v) => { if (settled) return; settled = true; dlg.close(); resolve(v); };
@@ -1706,19 +1859,19 @@ class App {
         el('p', { class: 'wb-hint', text: `白板「${name}」有未保存的更改，${action}将会丢失这些更改。` }),
         el('p', {
           class: 'wb-hint',
-          text: this.editor.doc.fileHandle?.name
-            ? `当前文件：${this.editor.doc.fileHandle.name} · Ctrl+S 覆盖它`
-            : (this.editor.doc.localFile ? `当前文件：${this.editor.doc.localFile.name} · 只能另存为` : '当前白板还没有保存到文件。'),
+          text: doc.fileHandle?.name
+            ? `当前文件：${doc.fileHandle.name} · Ctrl+S 覆盖它`
+            : (doc.localFile ? `当前文件：${doc.localFile.name} · 只能另存为` : '当前白板还没有保存到文件。'),
         }),
       ), {
+        onClose: () => finish(false),
         actions: [
           el('button', { class: 'wb-toggle', type: 'button', text: '取消', onclick: () => finish(false) }),
           el('button', { class: 'wb-toggle', type: 'button', text: '放弃更改', onclick: () => finish(true) }),
           el('button', {
             class: 'wb-primary', type: 'button', text: '保存并继续',
             onclick: async () => {
-              await this.save();
-              finish(!this.modified);
+              if (await this.save({ tab })) finish(!tab.dirty);
             },
           }),
         ],
@@ -1756,6 +1909,8 @@ class App {
    */
   renameAnnotation(target = null) {
     const ed = this.editor;
+    if (ed.blockedByLock()) return;
+    const page = ed.page;
     const e = target || [...ed.selection].find((x) => x.type === T.ANNOT);
     if (!e) { this.ui.toast('请先选中一个注释', 'warn'); return; }
     const input = el('input', { class: 'wb-input', value: e.title || '注释', placeholder: '这一条注释的标题' });
@@ -1768,11 +1923,14 @@ class App {
         el('button', {
           class: 'wb-primary', type: 'button', text: '保存',
           onclick: () => {
-            const before = ed.snapshot();
+            if (ed.page !== page || !page.elements.includes(e) || ed.blockedByLock()) { dlg.close(); return; }
             const v = input.value.trim();
-            e.title = v || '注释';
-            ed.invalidate(elementBoundsSafe(e));
-            ed.commitSnapshot(before, '注释标题');
+            const next = v || '注释';
+            if (e.title !== next) {
+              const before = ed.snapshot([e]);
+              e.title = next;
+              ed.commitSnapshot(before, '注释标题');
+            }
             dlg.close();
           },
         }),
@@ -1810,49 +1968,32 @@ class App {
   }
 
   async exportZip() {
-    const ed = this.editor;
     const ui = this.ui;
+    const source = this.#beginExport();
+    if (!source) return;
     try {
       ui.progress('正在打包 …');
-      const { zipSync, strToU8 } = await loadFflate();
-      const files = {};
-      files['manifest.json'] = strToU8(JSON.stringify(manifestFromDocument(ed.doc), null, 2));
-      ed.doc.pages.forEach((p, i) => {
-        files[`Pages/page${i + 1}.json`] = strToU8(JSON.stringify(pageForDisk(p), null, 1));
-      });
-      const names = new Set();
-      for (const p of ed.doc.pages) {
-        for (const e of p.elements) if (e.fileName) names.add(e.fileName);
-      }
-      let done = 0;
-      for (const name of names) {
-        done++;
-        if (done % 10 === 0) ui.progress(`正在打包资源 … ${done}/${names.size}`);
-        const url = ed.resources.urlFor(name);
-        if (!url) continue;
-        const buf = new Uint8Array(await (await fetch(url)).arrayBuffer());
-        files['Resources/Images/' + name] = buf;
-      }
-      if (ed.doc._pdfBytes && ed.doc.document?.fileName) {
-        files['Resources/Document/' + ed.doc.document.fileName] = ed.doc._pdfBytes;
-      }
+      const { doc, resources } = source;
+      const encoder = new TextEncoder();
       const altTexts = [];
-      ed.doc.pages.forEach((p, i) => p.elements.forEach((e, j) => {
+      doc.pages.forEach((p, i) => p.elements.forEach((e, j) => {
         if (e.altText) altTexts.push({ page: i + 1, index: j, type: e.type, altText: e.altText });
       }));
-      files['alt-text.json'] = strToU8(JSON.stringify(altTexts, null, 2));
-      files['whiteboard.json'] = strToU8(JSON.stringify({
-        name: ed.doc.name, pages: ed.doc.pages.length,
-        exported: new Date().toISOString(),
-      }, null, 2));
-      const zipped = zipSync(files, { level: 6 });
-      download(new Blob([zipped], { type: 'application/zip' }), `${ed.doc.name}-export.zip`);
-      ui.progress('');
+      const meta = { name: doc.name, pages: doc.pages.length, exported: new Date().toISOString() };
+      const blob = await noteBlob(doc, {
+        newFiles: resources.newFilesBytes(),
+        extraFiles: {
+          'alt-text.json': encoder.encode(JSON.stringify(altTexts, null, 2)),
+          'whiteboard.json': encoder.encode(JSON.stringify(meta, null, 2)),
+        },
+      });
+      download(blob.slice(0, blob.size, 'application/zip'), `${doc.name}-export.zip`);
       ui.toast('Zip 已导出', 'ok');
     } catch (err) {
-      ui.progress('');
       ui.toast('导出失败：' + err.message, 'error', 5000);
       console.error(err);
+    } finally {
+      this.#finishExport(source);
     }
   }
 }
@@ -1860,6 +2001,12 @@ class App {
 /* ------------------------------------------------------------------ *
  * Helpers
  * ------------------------------------------------------------------ */
+async function sameFile(a, b) {
+  if (a === b) return true;
+  if (a.name !== b.name || !a.isSameEntry) return false;
+  try { return await a.isSameEntry(b); } catch { return false; }
+}
+
 /** Shift+Alt+arrow resizes the selection along one axis, like Whiteboard. */
 function scaleSelection(ed, dx, dy) {
   const b = ed.selectionBounds();
@@ -1872,40 +2019,30 @@ function scaleSelection(ed, dx, dy) {
   ed.commitSnapshot(before, '缩放');
 }
 
-function pageBounds(ed, page) {
+function pageBounds(page) {
   let r = new Rect(); let any = false;
-  for (const pp of page.pdfPages || []) { const b = Rect.parse(pp.bounds); r = any ? r.union(b) : b; any = true; }
+  const add = (bounds) => {
+    if (![bounds.x, bounds.y, bounds.w, bounds.h].every(Number.isFinite) || bounds.isEmpty) return;
+    r = any ? r.union(bounds) : bounds;
+    any = true;
+  };
+  for (const pp of page.pdfPages || []) add(Rect.parse(pp.bounds));
   for (const e of page.elements) {
-    const b = elementBoundsSafe(e);
-    r = any ? r.union(b) : b; any = true;
+    if (!e.hidden) add(elementPaintBounds(e));
   }
   if (!any) return new Rect(0, 0, 1280, 720);
   return r;
 }
 
-function elementBoundsSafe(e) {
-  // Imported lazily to avoid a hard dependency cycle at module top-level.
-  const b = e.bounds != null ? Rect.parse(e.bounds) : null;
-  if (b) return b;
-  const pts = [];
-  if (e.inks) for (const p of e.inks) pts.push({ x: p.x, y: p.y });
-  if (e.points) for (const p of e.points) {
-    const s = typeof p === 'string' ? p : p.point;
-    const [x, y] = s.split(',').map(Number);
-    pts.push({ x, y });
-  }
-  if (!pts.length) return new Rect();
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const p of pts) {
-    minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
-    maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
-  }
-  const pad = (e.width || 0) / 2;
-  return new Rect(minX - pad, minY - pad, maxX - minX + pad * 2, maxY - minY + pad * 2);
-}
-
-/** Minimal image-only PDF writer, one JPEG per page. */
-function buildPdf(pages) {
+/**
+ * Image-only PDF writer: one PNG-backed image per page.
+ *
+ * Each page is the bitmap that `exportPng` would have produced for it, at the
+ * same 2× scale.  Only the container is different: the PNG's compressed RGB
+ * rows become a FlateDecode image XObject with PNG predictors, painted over
+ * the whole page.
+ */
+async function buildPdf(pages, { onProgress = null } = {}) {
   const enc = new TextEncoder();
   const chunks = [];
   const offsets = [0];
@@ -1917,7 +2054,7 @@ function buildPdf(pages) {
   };
   const startObj = () => { offsets.push(length); };
 
-  push('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+  push(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
   const objCount = 2 + pages.length * 3;
   const kids = [];
   for (let i = 0; i < pages.length; i++) kids.push(`${3 + i * 3} 0 R`);
@@ -1925,18 +2062,14 @@ function buildPdf(pages) {
   startObj(); push(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`);
   startObj(); push(`2 0 obj\n<< /Type /Pages /Count ${pages.length} /Kids [${kids.join(' ')}] >>\nendobj\n`);
 
-  const jpegBytes = pages.map((p) => {
-    const bin = atob(p.jpeg);
-    const arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    return arr;
-  });
-
-  pages.forEach((p, i) => {
+  if (onProgress) onProgress(0, pages.length);
+  for (let i = 0; i < pages.length; i++) {
+    const p = pages[i];
     const pageObj = 3 + i * 3;
     const contentObj = pageObj + 1;
     const imageObj = pageObj + 2;
-    const w = Math.round(p.w), h = Math.round(p.h);
+    const w = Math.round(p.width), h = Math.round(p.height);
+    const imageLength = p.parts.reduce((size, part) => size + part.length, 0);
     startObj();
     push(`${pageObj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] ` +
       `/Resources << /XObject << /Im0 ${imageObj} 0 R >> >> /Contents ${contentObj} 0 R >>\nendobj\n`);
@@ -1945,10 +2078,17 @@ function buildPdf(pages) {
     push(`${contentObj} 0 obj\n<< /Length ${content.length} >>\nstream\n${content}endstream\nendobj\n`);
     startObj();
     push(`${imageObj} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} ` +
-      `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes[i].length} >>\nstream\n`);
-    push(jpegBytes[i]);
+      '/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode ' +
+      `/DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns ${w} >> ` +
+      `/Length ${imageLength} >>\nstream\n`);
+    for (const part of p.parts) push(part);
     push('\nendstream\nendobj\n');
-  });
+    if (onProgress) {
+      onProgress(i + 1, pages.length);
+      // Give the progress bar a frame before the next page is copied in.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
 
   const xrefStart = length;
   let xref = `xref\n0 ${objCount + 1}\n0000000000 65535 f \n`;
@@ -1956,10 +2096,7 @@ function buildPdf(pages) {
   push(xref);
   push(`trailer\n<< /Size ${objCount + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`);
 
-  const out = new Uint8Array(length);
-  let off = 0;
-  for (const c of chunks) { out.set(c, off); off += c.length; }
-  return out;
+  return new Blob(chunks, { type: 'application/pdf' });
 }
 
 window.addEventListener('DOMContentLoaded', () => {

@@ -357,16 +357,34 @@ export function makeReaction({ bounds, emoji }) {
 /* ------------------------------------------------------------------ *
  * Point accessors — normalise the three storage styles into {x,y,pr}
  * ------------------------------------------------------------------ */
+const convertedPoints = new WeakMap();
+const EMPTY_POINTS = [];
+
+// Point transforms replace the array. Also detect appends and edits to the
+// sampled points on the mutable arrays exposed by the element format.
+export function pointGeometryStamp(points) {
+  const count = points.length;
+  const key = (point) => typeof point === 'string' ? point
+    : (point?.point ?? `${point?.x},${point?.y},${point?.pr ?? ''}`);
+  return `${count}|${key(points[0])}|${key(points[Math.floor(count / 2)])}|${key(points[count - 1])}`;
+}
+
 export function elementPoints(e) {
-  if (e.type === T.INK) return e.inks.map((p) => ({ x: p.x, y: p.y, pr: p.pr }));
-  if (e.points) {
-    return e.points.map((p) => {
+  if (e.type === T.INK) return e.inks || EMPTY_POINTS;
+  if (e._preview) return e.points;
+  if (Array.isArray(e.points)) {
+    const stamp = pointGeometryStamp(e.points);
+    const cached = convertedPoints.get(e.points);
+    if (cached?.stamp === stamp) return cached.points;
+    const points = e.points.map((p) => {
       if (typeof p === 'string') { const [x, y] = p.split(',').map(Number); return { x, y, pr: 1 }; }
       if (p.point) { const [x, y] = p.point.split(',').map(Number); return { x, y, pr: 1 }; }
       return { x: p.x, y: p.y, pr: p.pr ?? 1 };
     });
+    convertedPoints.set(e.points, { stamp, points });
+    return points;
   }
-  return [];
+  return EMPTY_POINTS;
 }
 
 export function setElementPoints(e, pts) {
@@ -393,32 +411,23 @@ export function localBounds(e) {
   // answer is memoised against a signature of the geometry it came from. A
   // shape stores its box as a string and the signature is that string, so an
   // unchanged shape is not re-parsed either.
-  const sig = boundsSignature(e);
+  const geometry = e.bounds ?? elementPoints(e);
+  const stamp = Array.isArray(geometry) && e.type === T.INK ? pointGeometryStamp(geometry) : null;
+  const width = e.width || 0;
   const hit = boundsCache.get(e);
-  if (hit && hit.sig === sig) return hit.rect.clone();
+  if (hit && hit.geometry === geometry && hit.stamp === stamp && hit.width === width && hit.type === e.type) return hit.rect.clone();
   let out;
   if (e.bounds != null) {
     out = Rect.parse(e.bounds);
   } else {
-    const pts = elementPoints(e);
-    const r = rectFromPoints(pts);
+    const r = rectFromPoints(geometry);
     // Shapes are stored as their outline; grow by half the stroke width so the
     // visual bounds match the geometry bounds.
-    const pad = (e.width || 0) / 2 + (IS_INK.has(e.type) ? (e.width || 0) / 2 : 0);
+    const pad = width / 2 + (IS_INK.has(e.type) ? width / 2 : 0);
     out = pad ? r.expand(pad) : r;
   }
-  boundsCache.set(e, { sig, rect: out });
+  boundsCache.set(e, { geometry, stamp, width, type: e.type, rect: out });
   return out.clone();
-}
-
-/** Cheap fingerprint of what a computed bounds depends on. */
-function boundsSignature(e) {
-  if (e.bounds != null) return `b|${e.bounds}`;
-  const n = e.inks ? e.inks.length : e.points ? e.points.length : 0;
-  const first = e.inks ? e.inks[0] : e.points ? e.points[0] : null;
-  const last = e.inks ? e.inks[e.inks.length - 1] : e.points ? e.points[e.points.length - 1] : null;
-  const edge = (p) => (p ? (p.x != null ? `${p.x},${p.y}` : p.point || '') : '');
-  return `${e.type}|${n}|${e.width || 0}|${edge(first)}|${edge(last)}`;
 }
 
 /** Axis-aligned world bounds taking rotation into account. */
@@ -489,24 +498,22 @@ export function hitTest(e, px, py, tol) {
 /** Marquee, rubber-band, selection test. */
 export function intersectsRect(e, rect, tol = 0) {
   if (e.hidden) return false;
+  const bounds = elementBounds(e);
+  if (!bounds.expand(tol).intersects(rect)) return false;
   if (IS_INK.has(e.type) || e.points) {
     const pts = elementPoints(e);
     if (e.type === T.ELLIPSE || e.type === T.RECT || POLYGON_SHAPES.has(e.type)) {
-      // closed shapes: use their AABB plus outline test
-      if (elementBounds(e).intersects(rect)) {
-        if (rect.containsRect(elementBounds(e))) return true;
-        const corners = [
-          { x: rect.left, y: rect.top }, { x: rect.right, y: rect.top },
-          { x: rect.right, y: rect.bottom }, { x: rect.left, y: rect.bottom },
-        ];
-        for (const c of corners) if (hitTest(e, c.x, c.y, tol)) return true;
-        return polylineIntersectsRect(elementPoints(e), rect);
-      }
-      return false;
+      if (rect.containsRect(bounds)) return true;
+      const corners = [
+        { x: rect.left, y: rect.top }, { x: rect.right, y: rect.top },
+        { x: rect.right, y: rect.bottom }, { x: rect.left, y: rect.bottom },
+      ];
+      if (corners.some((point) => hitTest(e, point.x, point.y, tol))) return true;
+      return polylineIntersectsRect(pts, rect.expand(tol), true);
     }
-    return polylineIntersectsRect(pts, rect);
+    return polylineIntersectsRect(pts, rect.expand(tol));
   }
-  return elementBounds(e).intersects(rect);
+  return true;
 }
 
 /** Lasso test: element is picked when any sample point falls inside the loop. */

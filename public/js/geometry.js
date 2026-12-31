@@ -69,6 +69,7 @@ export function distToSegment(px, py, ax, ay, bx, by) {
 
 /** Shortest distance from a point to a polyline. */
 export function distToPolyline(px, py, pts, closed = false) {
+  if (pts.length === 1) return Math.hypot(px - pts[0].x, py - pts[0].y);
   let best = Infinity;
   for (let i = 0; i + 1 < pts.length; i++) {
     best = Math.min(best, distToSegment(px, py, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y));
@@ -89,12 +90,12 @@ export function pointInPolygon(px, py, pts) {
 }
 
 /** Does a polyline cross or sit inside the given rect, marquee test? */
-export function polylineIntersectsRect(pts, rect) {
+export function polylineIntersectsRect(pts, rect, closed = false) {
   for (const p of pts) if (rect.containsPoint(p.x, p.y)) return true;
   for (let i = 0; i + 1 < pts.length; i++) {
     if (segmentIntersectsRect(pts[i], pts[i + 1], rect)) return true;
   }
-  return false;
+  return closed && pts.length > 2 && segmentIntersectsRect(pts[pts.length - 1], pts[0], rect);
 }
 
 export function segmentIntersectsRect(a, b, rect) {
@@ -108,9 +109,15 @@ export function segmentIntersectsRect(a, b, rect) {
   return rect.containsPoint(a.x, a.y) || rect.containsPoint(b.x, b.y);
 }
 
-function ccw(a, b, c) { return (c.y - a.y) * (b.x - a.x) > (b.y - a.y) * (c.x - a.x); }
 export function segmentsIntersect(a, b, c, d) {
-  return ccw(a, c, d) !== ccw(b, c, d) && ccw(a, b, c) !== ccw(a, b, d);
+  const side = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  const onSegment = (p, q, r) => r.x >= Math.min(p.x, q.x) && r.x <= Math.max(p.x, q.x)
+    && r.y >= Math.min(p.y, q.y) && r.y <= Math.max(p.y, q.y);
+  const ac = side(a, b, c), ad = side(a, b, d);
+  const ca = side(c, d, a), cb = side(c, d, b);
+  if (((ac > 0 && ad < 0) || (ac < 0 && ad > 0)) && ((ca > 0 && cb < 0) || (ca < 0 && cb > 0))) return true;
+  return (ac === 0 && onSegment(a, b, c)) || (ad === 0 && onSegment(a, b, d))
+    || (ca === 0 && onSegment(c, d, a)) || (cb === 0 && onSegment(c, d, b));
 }
 
 /* ------------------------------------------------------------------ *

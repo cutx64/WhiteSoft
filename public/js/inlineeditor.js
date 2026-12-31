@@ -30,9 +30,8 @@ export class InlineEditor {
   edit(target, opts = {}) {
     this.commit();
     const ed = this.editor;
-    const page = ed.page;
     this.current = target;
-    this.before = JSON.parse(JSON.stringify(target));
+    this.before = ed.snapshot([target]);
     // The canvas draws this element's raw source while it is being edited
     // instead of typeset math, so the cached raster has to be rebuilt.
     ed.invalidate();
@@ -76,6 +75,7 @@ export class InlineEditor {
     ta.addEventListener('blur', () => { if (this.current === target) commit(true); });
 
     requestAnimationFrame(() => {
+      if (this.current !== target) return;
       ta.focus();
       if (opts.selectAll) ta.select();
       else ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -247,23 +247,24 @@ export class InlineEditor {
     const ed = this.editor;
     // Repaint without the plain-source override, so TeX comes back.
     ed.invalidate();
-    const before = this.before;
-    const after = JSON.parse(JSON.stringify(target));
+    const snapshot = this.before;
+    const before = snapshot.states[0].state;
     this.before = null;
-    const changed = JSON.stringify(before) !== JSON.stringify(after);
+    const changed = JSON.stringify(before) !== JSON.stringify(target);
+    if (!save && changed) {
+      ed.restore(snapshot);
+      ed.onContentChange?.();
+    }
     if (!save || !changed) {
       // Revert wholly-empty creations handled by the caller.
-      if (this.onCommit) this.onCommit(target, { changed: false, before, after });
+      if (this.onCommit) this.onCommit(target, { changed: false, before, after: target });
       return;
     }
     // Text without a background shrinks to fit the content it grew to; a box
     // with a background keeps the shape the user gave it, like a note.
     if (target.type === T.TEXT && !target.fill) fitTextBox(target);
-    ed.history.push('编辑内容',
-      () => { Object.assign(target, before); ed.invalidate(); },
-      () => { Object.assign(target, after); ed.invalidate(); });
-    ed.invalidate();
-    if (this.onCommit) this.onCommit(target, { changed: true, before, after });
+    ed.commitSnapshot(snapshot, '编辑内容');
+    if (this.onCommit) this.onCommit(target, { changed: true, before, after: target });
   }
 }
 

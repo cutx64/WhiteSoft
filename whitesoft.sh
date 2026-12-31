@@ -73,11 +73,14 @@ port_in_use() {
 case "$PORT" in
   ''|*[!0-9]*) die "--port 需要一个数字，收到：$PORT" ;;
 esac
+while [[ "$PORT" == 0?* ]]; do PORT="${PORT#0}"; done
+[[ ${#PORT} -le 5 ]] && ((PORT >= 1 && PORT <= 65535)) || die "--port 范围为 1–65535"
 
 if port_in_use "$PORT"; then
   if [ "$AUTO_PORT" = "1" ]; then
     start="$PORT"
     while port_in_use "$PORT"; do
+      [ "$PORT" -lt 65535 ] || die "已到达端口上限 65535，请用 --port 指定其他端口。"
       PORT=$((PORT + 1))
       [ "$PORT" -gt $((start + 50)) ] && die "从 $start 起连续 50 个端口都被占用，请用 --port 指定。"
     done
@@ -87,7 +90,9 @@ if port_in_use "$PORT"; then
   fi
 fi
 
-URL="http://${HOST}:${PORT}/"
+URL_HOST="$HOST"
+[[ "$HOST" != *:* ]] || URL_HOST="[$HOST]"
+URL="http://${URL_HOST}:${PORT}/"
 
 # --- 启动横幅 -------------------------------------------------------------
 printf '\n\033[1m%s\033[0m — 本地白板\n' "$APP_NAME"

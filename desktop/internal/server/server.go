@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -327,9 +328,9 @@ func (h *handler) serveGzip(w http.ResponseWriter, r *http.Request, name string,
 		return
 	}
 	setHeaders(w, name)
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	w.Header().Add("Vary", "Accept-Encoding")
+	if acceptsGzip(r.Header.Get("Accept-Encoding")) {
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Add("Vary", "Accept-Encoding")
 		if rs, ok := gz.(io.ReadSeeker); ok {
 			http.ServeContent(w, r, name, st.ModTime(), rs)
 			return
@@ -349,6 +350,30 @@ func (h *handler) serveGzip(w http.ResponseWriter, r *http.Request, name string,
 		return
 	}
 	http.ServeContent(w, r, name, st.ModTime(), bytes.NewReader(data))
+}
+
+func acceptsGzip(header string) bool {
+	wildcard := false
+	for _, item := range strings.Split(header, ",") {
+		coding, params, _ := strings.Cut(item, ";")
+		coding = strings.ToLower(strings.TrimSpace(coding))
+		if coding != "gzip" && coding != "*" {
+			continue
+		}
+		allowed := true
+		for _, param := range strings.Split(params, ";") {
+			name, value, _ := strings.Cut(strings.TrimSpace(param), "=")
+			if strings.EqualFold(strings.TrimSpace(name), "q") {
+				q, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				allowed = err == nil && q > 0 && q <= 1
+			}
+		}
+		if coding == "gzip" {
+			return allowed
+		}
+		wildcard = allowed
+	}
+	return wildcard
 }
 
 func (h *handler) notFound(w http.ResponseWriter, r *http.Request, name string) {

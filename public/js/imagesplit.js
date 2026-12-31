@@ -77,11 +77,13 @@ function piecesFor(axis, at) {
  */
 export async function splitImage(ed, img, axis, at = 0.5) {
   if (!img || img.type !== T.IMAGE) return { ok: false, error: '只能切割图片。' };
-  const pieces = piecesFor(axis, at);
-  const index = ed.page.elements.indexOf(img);
-  if (index < 0) return { ok: false, error: '这张图片已经不在当前画纸上了。' };
+  if (ed.blockedByLock() || img.locked) return { ok: false, error: '锁定的图片无法切割。' };
+  const page = ed.page;
+  const resources = ed.resources;
+  const { bounds, fileName, rotation } = img;
+  if (!page.elements.includes(img)) return { ok: false, error: '这张图片已经不在当前画纸上了。' };
 
-  const src = ed.resources.get(img.fileName) || await ed.resources.load(img.fileName);
+  const src = resources.get(fileName) || await resources.load(fileName);
   if (!src || !src.naturalWidth || !src.naturalHeight) {
     return { ok: false, error: '图片还没加载好，稍后再试。' };
   }
@@ -91,8 +93,18 @@ export async function splitImage(ed, img, axis, at = 0.5) {
   if (!(b.w > 0) || !(b.h > 0)) return { ok: false, error: '图片太小，无法切割。' };
   const sw = src.naturalWidth;
   const sh = src.naturalHeight;
+  const extent = axis === 'horizontal' ? sh : sw;
+  if (extent < 2) return { ok: false, error: '图片分辨率太低，无法沿此方向切割。' };
+  const cut = Math.max(1, Math.min(extent - 1, Math.round(clampSplitFraction(at) * extent)));
+  const pieces = piecesFor(axis, cut / extent);
+  // Use the exact boundary after rounding to a source pixel.
+  if (axis === 'horizontal') {
+    pieces[0].bottom = pieces[1].top = cut / extent;
+  } else {
+    pieces[0].right = pieces[1].left = cut / extent;
+  }
 
-  const halves = [];
+  const crops = [];
   for (const piece of pieces) {
     // Where this half sits inside the element, in element units.
     const lw = b.w * (piece.right - piece.left);
@@ -118,8 +130,6 @@ export async function splitImage(ed, img, axis, at = 0.5) {
     } catch (err) {
       return { ok: false, error: '切割失败：' + (err?.message || err) };
     }
-    const fileName = ed.resources.addBytes(bytes, 'png');
-    await ed.resources.load(fileName);
 
     // Local centre of this half, rotated into world space around the original
     // centre — the element's own rotation is kept, its box is what changes.
@@ -127,33 +137,40 @@ export async function splitImage(ed, img, axis, at = 0.5) {
     const localCy = b.y + b.h * ((piece.top + piece.bottom) / 2);
     const c = rotatePoint(localCx, localCy, b.cx, b.cy, rot);
 
-    halves.push({
-      type: T.IMAGE,
-      bounds: new Rect(c.x - lw / 2, c.y - lh / 2, lw, lh).toString(),
-      rotation: rot,
-      fileName,
-    });
+    crops.push({ bytes, bounds: new Rect(c.x - lw / 2, c.y - lh / 2, lw, lh).toString() });
   }
 
+  const index = page.elements.indexOf(img);
+  if (ed._destroyed || ed.page !== page || resources !== ed.resources || ed.locked || img.locked
+    || img.bounds !== bounds || img.fileName !== fileName || img.rotation !== rotation || index < 0) {
+    return { ok: false, error: '切割期间画纸或图片已变化，请重新选择图片。' };
+  }
+  const halves = crops.map((crop) => ({
+      ...img,
+      bounds: crop.bounds,
+      rotation: rot,
+      fileName: resources.addBytes(crop.bytes, 'png'),
+    }));
+
   // Replace in place: same slot, so the pair keeps the picture's z-order.
-  ed.page.elements.splice(index, 1, ...halves);
-  ed.history.push('切割图片',
+  page.elements.splice(index, 1, ...halves);
+  ed.recordPageChange(page, '切割图片',
     () => {
       for (const h of halves) {
-        const i = ed.page.elements.indexOf(h);
-        if (i >= 0) ed.page.elements.splice(i, 1);
+        const i = page.elements.indexOf(h);
+        if (i >= 0) page.elements.splice(i, 1);
         ed.selection.delete(h);
       }
-      if (!ed.page.elements.includes(img)) {
-        ed.page.elements.splice(Math.min(index, ed.page.elements.length), 0, img);
+      if (!page.elements.includes(img)) {
+        page.elements.splice(Math.min(index, page.elements.length), 0, img);
       }
     },
     () => {
-      const i = ed.page.elements.indexOf(img);
-      if (i >= 0) ed.page.elements.splice(i, 1);
-      let at = Math.min(index, ed.page.elements.length);
+      const i = page.elements.indexOf(img);
+      if (i >= 0) page.elements.splice(i, 1);
+      let at = Math.min(index, page.elements.length);
       for (const h of halves) {
-        if (!ed.page.elements.includes(h)) ed.page.elements.splice(Math.min(at++, ed.page.elements.length), 0, h);
+        if (!page.elements.includes(h)) page.elements.splice(Math.min(at++, page.elements.length), 0, h);
       }
     });
 

@@ -112,13 +112,24 @@ export class AnnotLayer {
       if (rec) this.#place(rec, e);
       else this.#open(e);
     }
-    for (const [e, rec] of [...this.panels]) {
-      if (!seen.has(e) || !page.elements.includes(e)) this.#close(e, rec);
+    for (const [e, rec] of this.panels) {
+      if (!seen.has(e)) this.#close(e, rec);
     }
   }
 
   destroy() {
     for (const [e, rec] of [...this.panels]) this.#close(e, rec);
+  }
+
+  commitEditors() {
+    for (const { ed } of this.panels.values()) {
+      if (ed.mode !== 'idle') ed.cancelGesture();
+      ed.commitInlineEditor();
+    }
+  }
+
+  hasActiveGesture() {
+    return [...this.panels.values()].some(({ ed }) => ed.mode !== 'idle');
   }
 
   #open(e) {
@@ -135,12 +146,12 @@ export class AnnotLayer {
     ed.setDocument(annotBoardDoc(e), { resources: this.editor.resources, history: ed.history });
     ed.locked = this.editor.locked;
     ed.onLockedAction = () => this.editor.onLockedAction?.();
+    ed.onResourceError = (err) => this.app.editor.onResourceError?.(err);
 
-    const rec = { element: e, body, canvas, tools, ed, buttons: new Map(), width: null, bar: null };
+    const rec = { element: e, body, canvas, tools, ed, buttons: new Map(), bar: null };
     this.panels.set(e, rec);
     this.#place(rec, e);
     this.#buildTools(rec);
-    this.#fitCamera(rec);
 
     // The note's board is a board: selecting something in it brings up the same
     // action bar the board behind has, bound to this editor — so a text box in
@@ -185,15 +196,25 @@ export class AnnotLayer {
     const z = ed.camera.zoom;
     const x = Math.round((rect.x - ed.camera.x) * z);
     const y = Math.round((rect.y - ed.camera.y) * z);
-    const w = Math.max(40, Math.round(rect.w * z));
-    const h = Math.max(30, Math.round(rect.h * z));
+    const w = Math.max(1, Math.round(rect.w * z));
+    const h = Math.max(1, Math.round(rect.h * z));
     const st = rec.body.style;
-    const size = `${x},${y},${w},${h}`;
-    if (rec.size !== size) {
-      rec.size = size;
-      st.left = `${x}px`; st.top = `${y}px`; st.width = `${w}px`; st.height = `${h}px`;
+    if (rec.x !== x || rec.y !== y) {
+      rec.x = x;
+      rec.y = y;
+      st.left = `${x}px`;
+      st.top = `${y}px`;
+      rec.ed.forgetCanvasPosition();
+    }
+    if (rec.w !== w || rec.h !== h) {
+      const ratio = rec.w ? w / rec.w : null;
+      rec.w = w;
+      rec.h = h;
+      st.width = `${w}px`;
+      st.height = `${h}px`;
       rec.ed.resize();
-      this.#fitCamera(rec);
+      if (ratio == null) this.#fitCamera(rec);
+      else rec.ed.camera.zoom *= ratio;
     }
     rec.ed.locked = ed.locked;
   }
@@ -227,12 +248,12 @@ export class AnnotLayer {
     const undo = el('button', {
       class: 'wb-annot-tool', type: 'button', title: '撤销', html: icon('undo'),
       onpointerdown: (ev) => ev.preventDefault(),
-      onclick: () => { ed.history.undo(); ed.invalidate(); ed.requestRender(); this.app.markModified?.(); },
+      onclick: () => { if (!ed.blockedByLock()) ed.history.undo(); },
     });
     const redo = el('button', {
       class: 'wb-annot-tool', type: 'button', title: '重做', html: icon('redo'),
       onpointerdown: (ev) => ev.preventDefault(),
-      onclick: () => { ed.history.redo(); ed.invalidate(); ed.requestRender(); this.app.markModified?.(); },
+      onclick: () => { if (!ed.blockedByLock()) ed.history.redo(); },
     });
     rec.tools.append(undo, redo);
     rec.tools.append(el('span', { class: 'wb-annot-gap' }));

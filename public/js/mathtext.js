@@ -71,7 +71,7 @@ const MAX_RASTERS = 240;
  * ------------------------------------------------------------------ */
 /** One record per typeface: idle, loading, ready or error. */
 const engines = new Map();
-let onRaster = null;
+const rasterListeners = new Set();
 
 function engineRecord(font) {
   const id = knownFont(font) ? font : DEFAULT_MATH_FONT;
@@ -84,8 +84,11 @@ function engineRecord(font) {
 }
 
 /** Called, once per arrival, when a bitmap becomes drawable. */
-export function setRasterHandler(fn) { onRaster = fn; }
-function notifyRaster() { if (onRaster) onRaster(); }
+export function subscribeRasters(fn) {
+  rasterListeners.add(fn);
+  return () => rasterListeners.delete(fn);
+}
+function notifyRaster() { for (const fn of rasterListeners) fn(); }
 
 /**
  * The page that lives inside a frame: the configuration, then the engine.
@@ -256,7 +259,7 @@ export function hasMathSyntax(text) {
 const expressions = new Map();
 /** @type {Map<string, object>} `${key}@${px}#${colour}` -> {img} */
 const rasters = new Map();
-const rasterizing = new Set();
+const rasterizing = new Map();
 /** How often one expression has asked for a font range that is still loading. */
 const retries = new Map();
 const MAX_RETRIES = 3;
@@ -364,25 +367,32 @@ function bucketFor(pxH) {
 }
 
 /** Bitmap for one expression at, at least, `pxH` device pixels tall. */
-function raster(key, rec, pxH, color) {
+function raster(key, rec, pxH, color, retained) {
   const bucket = bucketFor(pxH);
   const rk = key + '@' + bucket + '#' + (color || '#000000');
-  const hit = rasters.get(rk);
-  if (hit) return hit.img; // still null while decoding
-  if (rasterizing.has(rk)) return null;
-  rasterizing.add(rk);
-  const { url } = svgUrl(rec, bucket, color);
-  const img = new Image();
-  img.decoding = 'async';
-  img.onload = () => {
-    rasterizing.delete(rk);
-    rasters.set(rk, { img });
-    evictRasters();
-    notifyRaster();
-  };
-  img.onerror = () => { rasterizing.delete(rk); rasters.set(rk, { img: null }); };
-  img.src = url;
-  return null;
+  let entry = retained?.get(rk) || rasters.get(rk) || rasterizing.get(rk);
+  if (!entry) {
+    const { url } = svgUrl(rec, bucket, color);
+    const img = new Image();
+    img.decoding = 'async';
+    entry = { img: null };
+    entry.ready = new Promise((resolve) => {
+      const finish = (image) => {
+        entry.img = image;
+        rasterizing.delete(rk);
+        rasters.set(rk, entry);
+        evictRasters();
+        resolve();
+        if (image) notifyRaster();
+      };
+      img.onload = () => finish(img);
+      img.onerror = () => finish(null);
+      img.src = url;
+    });
+    rasterizing.set(rk, entry);
+  }
+  retained?.set(rk, entry);
+  return entry.img;
 }
 
 function evictRasters() {
@@ -423,7 +433,7 @@ function fontMetrics(ctx, size, opts) {
  *
  * @returns {{error:boolean, pending:boolean, w:number, h:number, depth:number, img:Image|null}}
  */
-export function mathAtom(latex, display, ctx, size, opts = {}, pxScale = 1, font = DEFAULT_MATH_FONT, color = null) {
+export function mathAtom(latex, display, ctx, size, opts = {}, pxScale = 1, font = DEFAULT_MATH_FONT, color = null, retained = null) {
   const rec = typeset(latex, display, font);
   if (!rec || rec.error) {
     ctx.font = fontString(size, opts);
@@ -434,7 +444,7 @@ export function mathAtom(latex, display, ctx, size, opts = {}, pxScale = 1, font
   const h = rec.hEx * fm.ex;
   const depth = rec.dEx * fm.ex;
   const key = engineRecord(font).id + '|' + exprKey(latex, display);
-  const img = raster(key, rec, h * pxScale, color);
+  const img = raster(key, rec, h * pxScale, color, retained);
   return { error: false, pending: false, latex, display, w, h, depth, ascent: fm.ascent, img };
 }
 
@@ -456,7 +466,7 @@ export function mathAtom(latex, display, ctx, size, opts = {}, pxScale = 1, font
  * @param {number} pxScale world units -> device pixels, for raster sharpness
  * @returns {Array<{items:Array<object>, w:number, rise:number, height:number}>}
  */
-export function layoutRichText(ctx, text, size, maxWidth, opts = {}, pxScale = 1) {
+export function layoutRichText(ctx, text, size, maxWidth, opts = {}, pxScale = 1, retained = null) {
   ctx.font = fontString(size, opts);
   const rich = hasMathSyntax(text);
   const lines = [];
@@ -490,7 +500,7 @@ export function layoutRichText(ctx, text, size, maxWidth, opts = {}, pxScale = 1
   const runs = rich ? parseMathRuns(text) : [{ type: 'text', text: String(text ?? '') }];
   for (const run of runs) {
     if (run.type === 'math') {
-      const atom = mathAtom(run.latex, run.display, ctx, size, opts, pxScale, mathFont, ink);
+      const atom = mathAtom(run.latex, run.display, ctx, size, opts, pxScale, mathFont, ink, retained);
       if (atom.display && lineW > 0) pushLine();
       if (lineW + atom.w > maxWidth && lineW > 0) pushLine();
       items.push({ kind: 'math', atom, w: atom.w });
@@ -510,6 +520,23 @@ export function layoutRichText(ctx, text, size, maxWidth, opts = {}, pxScale = 1
   }
   if (items.length || !autoBroken) pushLine();
   return lines;
+}
+
+export async function prepareMathImages(notes) {
+  const formulas = notes.filter(({ element }) => hasMathSyntax(element.text || ''));
+  if (!formulas.length) return null;
+  const fonts = new Set(formulas.map(({ element }) => element.mathFont || DEFAULT_MATH_FONT));
+  await Promise.all([...fonts].map((font) => ensureMathJax(font)));
+  const ctx = document.createElement('canvas').getContext('2d');
+  const images = new Map();
+  for (const { element, scale, size } of formulas) {
+    const color = argbToRgba(element.textColor || '#FF000000');
+    for (const run of parseMathRuns(element.text)) {
+      if (run.type === 'math') mathAtom(run.latex, run.display, ctx, size, element, scale, element.mathFont, color, images);
+    }
+  }
+  await Promise.all([...images.values()].map(({ ready }) => ready));
+  return images;
 }
 
 /**

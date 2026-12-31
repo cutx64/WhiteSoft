@@ -19,8 +19,6 @@ export const DEFAULT_SCREEN_SCALE = 2;
 /** Canonical logical viewport width Microsoft Whiteboard lays PDF pages out in. */
 export const LAYOUT_WIDTH = DEFAULT_SCREEN_W / DEFAULT_SCREEN_SCALE; // 1440
 
-let pageCounter = 0;
-
 export function createPage(overrides = {}) {
   return { elements: [], scale: 1, pdfPages: [], ...overrides };
 }
@@ -51,8 +49,9 @@ export function nowStamp() {
 /* ------------------------------------------------------------------ *
  * manifest <-> in-memory document
  * ------------------------------------------------------------------ */
-export function manifestFromDocument(doc) {
-  return {
+export function manifestFromDocument(doc, name = doc.name) {
+  const manifest = {
+    ...doc._manifest,
     id: doc.id,
     version: doc.version || NOTE_VERSION,
     screenWidthPixels: doc.screenWidthPixels,
@@ -62,33 +61,41 @@ export function manifestFromDocument(doc) {
     currentPage: doc.currentPage + 1,
     backgroundColor: doc.backgroundColor || '#FFFFFFFF',
     createTime: doc.createTime || nowStamp(),
-    ...(doc.document ? { document: { fileName: doc.document.fileName } } : {}),
   };
+  if (doc._customName && name) manifest.whiteSoftTitle = name;
+  else delete manifest.whiteSoftTitle;
+  if (doc.document) manifest.document = { ...doc.document };
+  else delete manifest.document;
+  return manifest;
 }
 
 export function documentFromManifest(manifest, pages) {
+  const currentPage = Number(manifest.currentPage);
   return createDocument({
+    _manifest: manifest,
     id: manifest.id || uuid(),
     version: manifest.version || NOTE_VERSION,
     screenWidthPixels: manifest.screenWidthPixels || DEFAULT_SCREEN_W,
     screenHeightPixels: manifest.screenHeightPixels || DEFAULT_SCREEN_H,
     screenScale: manifest.screenScale || DEFAULT_SCREEN_SCALE,
-    pages,
-    currentPage: Math.max(0, Math.min((manifest.currentPage || 1) - 1, pages.length - 1)),
+    pages: pages.length ? pages : [createPage()],
+    currentPage: Number.isSafeInteger(currentPage) ? Math.max(0, Math.min(currentPage - 1, pages.length - 1)) : 0,
     backgroundColor: manifest.backgroundColor || '#FFFFFFFF',
     createTime: manifest.createTime || nowStamp(),
-    document: manifest.document ? { fileName: manifest.document.fileName } : null,
+    document: manifest.document && typeof manifest.document === 'object' ? { ...manifest.document } : null,
   });
 }
 
 /** Every resource entry name an archive must keep in order to stay intact. */
 export function referencedResources(doc) {
   const out = new Set();
-  for (const page of doc.pages) {
+  const visit = (page) => {
     for (const e of page.elements) {
       if (e.fileName) out.add('Resources/Images/' + e.fileName);
+      for (const inner of e.board?.pages || []) visit(inner);
     }
-  }
+  };
+  for (const page of doc.pages) visit(page);
   if (doc.document?.fileName) out.add('Resources/Document/' + doc.document.fileName);
   return [...out];
 }
@@ -187,18 +194,23 @@ export async function openLocalNote(file, { onProgress } = {}) {
   const zip = await ZipReader.open(file);
   onProgress?.('读取清单…');
   const manifest = (await zip.json('manifest.json')) || {};
-  const order = (manifest.pages || []).map((p) => p.fileName).filter(Boolean);
+  if (typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('白板清单格式无效');
+  const order = Array.isArray(manifest.pages)
+    ? manifest.pages.map((p) => p?.fileName).filter((name) => typeof name === 'string' && name) : [];
   const names = order.length
     ? order.map((n) => (n.startsWith('Pages/') ? n : 'Pages/' + n))
     : zip.list().filter((n) => /^Pages\/.*\.json$/.test(n)).sort(naturalPageOrder);
   const pages = [];
   for (let i = 0; i < names.length; i++) {
     const raw = await zip.json(names[i]);
-    pages.push(normalizePage(raw || { elements: [] }));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`无法读取画纸 ${names[i]}`);
+    pages.push(normalizePage(raw));
     if (i % 8 === 0 || i === names.length - 1) onProgress?.(`读取页面… ${i + 1}/${names.length}`);
   }
   const doc = documentFromManifest(manifest, pages);
-  doc.name = file.name.replace(/\.note$/i, '');
+  doc._customName = typeof manifest.whiteSoftTitle === 'string' && !!manifest.whiteSoftTitle.trim();
+  doc.name = doc._customName ? manifest.whiteSoftTitle : file.name.replace(/\.(note|whiteboard)$/i, '');
+  doc._archivePageNames = new Set(names);
   doc.entryCount = zip.list().length;
   doc.archiveBytes = file.size;
   doc.localArchive = zip;
@@ -214,11 +226,10 @@ function naturalPageOrder(a, b) {
 
 function normalizePage(p) {
   return {
-    elements: stripPrivate(Array.isArray(p.elements) ? p.elements : []),
-    scale: typeof p.scale === 'number' ? p.scale : 1,
-    pdfPages: Array.isArray(p.pdfPages) ? p.pdfPages : [],
-    ...(p.bg ? { bg: p.bg } : {}),
-    ...(p.background ? { background: p.background } : {}),
+    ...p,
+    elements: stripPrivate(Array.isArray(p.elements) ? p.elements.filter((e) => e && typeof e === 'object' && !Array.isArray(e)) : []),
+    scale: Number.isFinite(p.scale) && p.scale > 0 ? p.scale : 1,
+    pdfPages: Array.isArray(p.pdfPages) ? p.pdfPages.filter((frame) => frame && typeof frame.bounds === 'string') : [],
   };
 }
 
@@ -240,111 +251,90 @@ export function stripPrivate(elements) {
   for (const el of elements) {
     if (!el || typeof el !== 'object') continue;
     for (const k of PRIVATE_ELEMENT_KEYS) if (k in el) delete el[k];
+    for (const page of el.board?.pages || []) stripPrivate(page.elements);
   }
   return elements;
 }
 
 /** A page exactly as it belongs on disk, run-time keys removed. */
 export function pageForDisk(p) {
-  const out = {};
-  for (const [k, v] of Object.entries(p)) if (!k.startsWith('_')) out[k] = v;
-  out.elements = stripPrivate(out.elements || []);
+  const out = Object.fromEntries(Object.entries(p).filter(([key]) => !key.startsWith('_') && key !== 'blankBackdrop'));
+  out.elements ||= [];
   return out;
 }
 
 /** Persist the document as a .note archive. */
 export function serializePage(p) {
-  const out = { elements: stripPrivate(p.elements), scale: p.scale };
-  if (p.pdfPages && p.pdfPages.length) out.pdfPages = p.pdfPages.map((x) => ({ pageNumber: x.pageNumber, bounds: x.bounds }));
-  if (p.bg) out.bg = p.bg;
+  const out = pageForDisk(p);
+  if (p.pdfPages?.length) out.pdfPages = p.pdfPages.map(({ bitmap, ...frame }) => frame);
+  else delete out.pdfPages;
   return out;
 }
 
 /**
- * Write the document back into the file it was opened from.
+ * Capture page and manifest bytes before the first asynchronous write.
  *
  * A board opened from disk is saved *in place* through its
  * `FileSystemFileHandle`, so Ctrl+S overwrites the file the user picked
  * instead of asking for a new name.  The archive is streamed entry by entry —
- * pages and the manifest are recompressed, every other entry is carried over
- * byte for byte, inflated on the fly, stored verbatim, so nothing a `.note`
- * contained is lost, and a 300 MB board never has to fit in memory twice.
- *
- * @param {object} doc
- * @param {FileSystemFileHandle} handle
- * @param {{newFiles?: Object<string, Uint8Array>, drop?: Set<string>, recompress?: boolean}} opts
- *   `newFiles` are freshly added resources; `drop` names entries the caller has
- *   decided to discard, compaction, — they are skipped instead of copied;
- *   `recompress` deflates entries that are currently stored uncompressed.
+ * pages and the manifest are recompressed, and the original resources are
+ * written as compressed slices of the source file.
  */
-const strToU8 = (text) => new TextEncoder().encode(text);
+const noteEncoder = new TextEncoder();
+const encodeNoteJson = (value) => noteEncoder.encode(JSON.stringify(value,
+  (key, field) => PRIVATE_ELEMENT_KEYS.includes(key) ? undefined : field));
 
-export async function writeNoteToHandle(doc, handle, { newFiles = {}, drop = null, recompress = false } = {}) {
-  const writable = await handle.createWritable();
-  const zip = new ZipWriter(writable);
-  // Entries are copied from the archive as they were; that snapshot goes stale
-  // as soon as anything writes to the file, including our own previous save,
-  // so a failed read is retried against a fresh read of the file.
-  let reader = doc.localArchive;
-  try {
-    await zip.add('manifest.json', strToU8(JSON.stringify(manifestFromDocument(doc), null, 1)));
-    for (let i = 0; i < doc.pages.length; i++) {
-      await zip.add(`Pages/page${i + 1}.json`, strToU8(JSON.stringify(serializePage(doc.pages[i]), null, 1)));
-    }
-    const written = new Set(['manifest.json', ...doc.pages.map((_, i) => `Pages/page${i + 1}.json`)]);
+function snapshotNote(doc, name) {
+  const entries = new Map([['manifest.json', encodeNoteJson(manifestFromDocument(doc, name))]]);
+  doc.pages.forEach((page, index) => {
+    entries.set(`Pages/page${index + 1}.json`, encodeNoteJson(serializePage(page)));
+  });
+  return {
+    entries, reader: doc.localArchive, archivePageNames: doc._archivePageNames,
+    pdfName: doc.document?.fileName && `Resources/Document/${doc.document.fileName}`, pdfBytes: doc._pdfBytes,
+  };
+}
 
-    for (const [name, bytes] of Object.entries(newFiles)) {
-      if (!bytes || written.has(name)) continue;
-      if (drop && drop.has(name)) continue;
-      await zip.add(name, bytes);
-      written.add(name);
-    }
-
-    if (reader) {
-      const names = reader.list();
-      for (const name of names) {
-        if (written.has(name)) continue;
-        if (drop && drop.has(name)) continue;
-        let rawEntry = null;
-        try {
-          rawEntry = await reader.raw(name);
-        } catch {
-          reader = await ZipReader.open(await handle.getFile());
-          doc.localArchive = reader;
-          if (!reader.has(name)) continue;
-          rawEntry = await reader.raw(name);
-        }
-        if (!rawEntry) continue;
-        if (recompress && rawEntry.entry.method === 0 && rawEntry.entry.usize > 128) {
-          // Stored entry: re-add it so the writer can deflate it, and it
-          // keeps the stored form when that turns out to be smaller.
-          const bytes = await reader.read(name);
-          if (bytes) {
-            await zip.add(name, bytes);
-            written.add(name);
-            continue;
-          }
-        }
-        // Unchanged data keeps its original bytes: no recompression, no growth.
-        zip.addRaw(name, {
-          method: rawEntry.entry.method,
-          crc: rawEntry.entry.crc,
-          usize: rawEntry.entry.usize,
-          data: rawEntry.data,
-        });
-        written.add(name);
+async function writeArchive(zip, snapshot, { newFiles = {}, extraFiles = {}, drop, recompress = false } = {}) {
+  const { entries, reader, archivePageNames, pdfName, pdfBytes } = snapshot;
+  for (const [name, bytes] of entries) await zip.add(name, bytes);
+  const added = new Set();
+  for (const [name, bytes] of Object.entries(extraFiles)) {
+    await zip.add(name, bytes);
+    added.add(name);
+  }
+  if (pdfName && pdfBytes && !reader?.has(pdfName) && !drop?.has(pdfName)) {
+    await zip.add(pdfName, pdfBytes);
+    added.add(pdfName);
+  }
+  for (const [name, bytes] of Object.entries(newFiles)) {
+    if (!bytes || entries.has(name) || added.has(name) || drop?.has(name) || reader?.has(name)) continue;
+    await zip.add(name, bytes, { compress: !/^Resources\/Images\/.*\.(?:png|jpe?g|gif|webp|avif)$/i.test(name) });
+    added.add(name);
+  }
+  if (reader) {
+    for (const name of reader.list()) {
+      if (entries.has(name) || added.has(name) || drop?.has(name) || archivePageNames?.has(name)) continue;
+      const entry = reader.entry(name);
+      if (recompress && entry.method === 0 && entry.usize > 128) {
+        await zip.add(name, await reader.read(name));
+      } else {
+        const raw = await reader.raw(name, { asBlob: true });
+        await zip.addRaw(name, { ...entry, data: raw.data });
       }
-    } else if (doc._pdfBytes && doc.document?.fileName) {
-      // A board whose archive is gone, should not normally happen: keep the
-      // embedded PDF at least.
-      const name = 'Resources/Document/' + doc.document.fileName;
-      if (!written.has(name)) await zip.add(name, doc._pdfBytes);
     }
+  }
+  return zip.finish();
+}
 
-    const written_bytes = await zip.finish();
-    doc.archiveBytes = written_bytes;
-    doc.localArchive = reader;      // the reader the next save should start from
-    return { bytes: written_bytes, target: handle.name || '本地文件' };
+export async function writeNoteToHandle(doc, handle, options = {}) {
+  const snapshot = snapshotNote(doc, options.name);
+  const zip = new ZipWriter(await handle.createWritable());
+  try {
+    const bytes = await writeArchive(zip, snapshot, options);
+    doc.archiveBytes = bytes;
+    doc._archivePageNames = new Set([...snapshot.entries.keys()].slice(1));
+    return { bytes, target: handle.name || '本地文件' };
   } catch (err) {
     await zip.abort();
     throw err;
@@ -358,7 +348,8 @@ export async function writeNoteToHandle(doc, handle, { newFiles = {}, drop = nul
  * is Firefox and Safari.  Everywhere else the archive is streamed straight
  * into the file, so a 300 MB board never has to fit in memory.
  */
-export async function noteBlob(doc, { newFiles = {}, drop = null } = {}) {
+export async function noteBlob(doc, options = {}) {
+  const snapshot = snapshotNote(doc, options.name);
   const chunks = [];
   const sink = {
     write: async (bytes) => { chunks.push(bytes); },
@@ -367,35 +358,7 @@ export async function noteBlob(doc, { newFiles = {}, drop = null } = {}) {
   };
   const zip = new ZipWriter(sink);
   try {
-    await zip.add('manifest.json', strToU8(JSON.stringify(manifestFromDocument(doc), null, 1)));
-    for (let i = 0; i < doc.pages.length; i++) {
-      await zip.add(`Pages/page${i + 1}.json`, strToU8(JSON.stringify(serializePage(doc.pages[i]), null, 1)));
-    }
-    const written = new Set(['manifest.json', ...doc.pages.map((_, i) => `Pages/page${i + 1}.json`)]);
-    for (const [name, bytes] of Object.entries(newFiles)) {
-      if (!bytes || written.has(name) || (drop && drop.has(name))) continue;
-      await zip.add(name, bytes);
-      written.add(name);
-    }
-    const reader = doc.localArchive;
-    if (reader) {
-      for (const name of reader.list()) {
-        if (written.has(name) || (drop && drop.has(name))) continue;
-        const raw = await reader.raw(name);
-        if (!raw) continue;
-        zip.addRaw(name, {
-          method: raw.entry.method,
-          crc: raw.entry.crc,
-          usize: raw.entry.usize,
-          data: raw.data,
-        });
-        written.add(name);
-      }
-    } else if (doc._pdfBytes && doc.document?.fileName) {
-      const name = 'Resources/Document/' + doc.document.fileName;
-      if (!written.has(name)) await zip.add(name, doc._pdfBytes);
-    }
-    await zip.finish();
+    await writeArchive(zip, snapshot, options);
     return new Blob(chunks, { type: 'application/x-note' });
   } catch (err) {
     await zip.abort();

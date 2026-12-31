@@ -1,4 +1,4 @@
-﻿// Command whitesoft is the WhiteSoft desktop app.
+// Command whitesoft is the WhiteSoft desktop app.
 //
 // It is the whole whiteboard in one binary: the web client that the repository
 // hosts in `public/` is embedded, served from an in-process loopback HTTP
@@ -38,8 +38,12 @@ const version = "2.0.0"
 
 func main() {
 	defer func() {
-		if r := recover(); r != nil && !desktop.StdoutUsable() {
-			desktop.ShowError("WhiteSoft 已停止", fmt.Sprint(r))
+		if r := recover(); r != nil {
+			if !desktop.StdoutUsable() {
+				desktop.ShowError("WhiteSoft 已停止", fmt.Sprint(r))
+				os.Exit(1)
+			}
+			panic(r)
 		}
 	}()
 
@@ -75,6 +79,9 @@ type options struct {
 
 func run(args []string) error {
 	opts, err := parseFlags(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -99,6 +106,10 @@ func applyDataDir(dir string) {
 
 func parseFlags(args []string) (options, error) {
 	var opts options
+	if len(args) > 0 && args[0] == "serve" {
+		opts.noWindow = true
+		args = args[1:]
+	}
 	fs := flag.NewFlagSet("whitesoft", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
@@ -110,18 +121,21 @@ func parseFlags(args []string) (options, error) {
 	fs.StringVar(&opts.host, "host", "127.0.0.1", "监听地址；改成 0.0.0.0 会暴露到局域网")
 	fs.IntVar(&opts.width, "width", 1440, "窗口宽度（像素）")
 	fs.IntVar(&opts.height, "height", 900, "窗口高度（像素）")
-	fs.BoolVar(&opts.noWindow, "no-window", false, "不开窗口，只启动本地服务并打印地址")
+	fs.BoolVar(&opts.noWindow, "no-window", opts.noWindow, "不开窗口，只启动本地服务并打印地址")
 	fs.BoolVar(&opts.debug, "debug", false, "打开开发者工具与右键菜单，便于排查界面问题")
 	fs.BoolVar(&opts.version, "version", false, "显示版本")
 	fs.StringVar(&opts.dataDir, "data-dir", "", "存放 WebView2 数据目录的位置；默认自动挑选可写的位置")
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return opts, nil
-		}
 		return opts, err
+	}
+	if fs.NArg() != 0 {
+		return opts, fmt.Errorf("无法识别的参数：%s", fs.Arg(0))
 	}
 	if opts.port < 0 || opts.port > 65535 {
 		return opts, fmt.Errorf("端口非法：%d", opts.port)
+	}
+	if opts.width < 1 || opts.height < 1 {
+		return opts, errors.New("窗口宽度和高度必须大于 0")
 	}
 	return opts, nil
 }
@@ -161,6 +175,7 @@ func runApp(opts options) error {
 	// The window blocks the calling goroutine (and owns the process main
 	// thread), so the shutdown plumbing lives in its own goroutine.
 	shutdown := make(chan struct{})
+	defer close(shutdown)
 	go func() {
 		select {
 		case <-srv.Done():
@@ -173,10 +188,16 @@ func runApp(opts options) error {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
 	go func() {
-		<-sig
-		// Closing the window ends `Open`; the deferred Stop closes the socket.
-		os.Exit(0)
+		select {
+		case <-sig:
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = srv.Stop(ctx)
+			os.Exit(0)
+		case <-shutdown:
+		}
 	}()
 
 	res := desktop.Open(desktop.Options{
@@ -191,15 +212,16 @@ func runApp(opts options) error {
 	// simply does not work, so the client is served in the browser instead: the
 	// same code, the same features, one click away.
 	if res.Err != nil {
+		fmt.Fprintln(os.Stderr, "桌面窗口启动失败："+res.Err.Error())
+		if err := desktop.OpenBrowser(srv.URL()); err != nil {
+			return errors.Join(res.Err, err)
+		}
 		if !desktop.StdoutUsable() {
 			desktop.ShowInfo("WhiteSoft",
 				"桌面窗口没能打开，已经改用浏览器打开同一个界面。\n\n原因：\n"+res.Err.Error())
 		}
-		if err := desktop.OpenBrowser(srv.URL()); err != nil {
-		}
 		return runHeadless(srv)
 	}
-	close(shutdown)
 	fmt.Println("窗口已关闭")
 	return res.Err
 }
@@ -208,6 +230,7 @@ func runApp(opts options) error {
 func runHeadless(srv *server.Server) error {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
 	select {
 	case <-sig:
 		fmt.Println("\n正在退出 …")

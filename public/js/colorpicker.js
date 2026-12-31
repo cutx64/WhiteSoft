@@ -12,7 +12,7 @@
  * converted to and from HSV.  Callers only ever hand in and receive that one
  * format.
  */
-import { el, hexToArgb } from './util.js';
+import { el } from './util.js';
 
 /**
  * `#AARRGGBB` / `#RRGGBB` / `#RGB` → `{r, g, b, a}`, tolerant about what it is
@@ -146,9 +146,10 @@ export function colorPicker({
       v: 1 - Math.max(0, Math.min(1, (ev.clientY - r.top) / Math.max(1, r.height))),
     };
   };
-  let dragging = false;
+  let dragging = null;
   area.addEventListener('pointerdown', (ev) => {
-    dragging = true;
+    if (dragging !== null || ev.button !== 0) return;
+    dragging = ev.pointerId;
     // Capture keeps the drag alive outside the square, but it throws when there
     // is no live pointer, synthetic events, some input devices, — that must not
     // take the rest of the gesture down with it.
@@ -158,19 +159,20 @@ export function colorPicker({
     ev.preventDefault();
   });
   area.addEventListener('pointermove', (ev) => {
-    if (!dragging) return;
+    if (dragging !== ev.pointerId) return;
     hsv = { ...hsv, ...fromPointer(ev) };
     render(false);
   });
   const drop = (ev) => {
-    if (!dragging) return;
-    dragging = false;
+    if (dragging !== ev.pointerId) return;
+    dragging = null;
     try { area.releasePointerCapture?.(ev.pointerId); } catch { /* not captured */ }
-    hsv = { ...hsv, ...fromPointer(ev) };
+    if (ev.type === 'pointerup') hsv = { ...hsv, ...fromPointer(ev) };
     render(true);
   };
   area.addEventListener('pointerup', drop);
   area.addEventListener('pointercancel', drop);
+  area.addEventListener('lostpointercapture', drop);
 
   area.addEventListener('keydown', (ev) => {
     const step = ev.shiftKey ? 0.1 : 0.02;
@@ -192,13 +194,14 @@ export function colorPicker({
 
   const readHex = (commit) => {
     const text = hexInput.value.trim().replace(/^#/, '');
-    if (!/^[0-9a-fA-F]{6}$/.test(text)) { render(false); return; }
+    if (!/^[0-9a-fA-F]{6}$/.test(text)) return;
     const { r, g, b } = parseColor(`#${text}`);
     hsv = rgbToHsv(r, g, b);
     render(commit);
   };
   hexInput.addEventListener('input', () => readHex(false));
   hexInput.addEventListener('change', () => readHex(true));
+  hexInput.addEventListener('blur', () => render(false, false));
   hexInput.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') { ev.preventDefault(); readHex(true); }
     ev.stopPropagation();                    // never let the canvas see typing

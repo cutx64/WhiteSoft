@@ -59,8 +59,9 @@ if /i "%~1"=="--port"      ( set "PORT=%~2" & shift & shift & goto parse )
 if /i "%~1"=="-H"          ( set "HOST=%~2" & shift & shift & goto parse )
 if /i "%~1"=="--host"      ( set "HOST=%~2" & shift & shift & goto parse )
 if /i "%~1"=="--"          ( shift & call :collect_all & goto parse_done )
-if /i "%~1"=="--port=*"    ( set "PORT=!%~1:*--port=!" & shift & goto parse )
-if /i "%~1"=="--host=*"    ( set "HOST=!%~1:*--host=!" & shift & goto parse )
+set "ARG=%~1"
+if /i "!ARG:~0,7!"=="--port=" ( set "PORT=!ARG:~7!" & shift & goto parse )
+if /i "!ARG:~0,7!"=="--host=" ( set "HOST=!ARG:~7!" & shift & goto parse )
 set "EXTRA=!EXTRA! %~1"
 shift
 goto parse
@@ -79,13 +80,7 @@ set "C_RED="
 set "C_YELLOW="
 set "C_CYAN="
 if "%NO_COLOR%"=="0" (
-  rem ask PowerShell for one real ESC byte 0x1B instead of embedding it here
-  set "ESC_FILE=%TEMP%\whitesoft_esc_%RANDOM%%RANDOM%.tmp"
-  powershell -NoProfile -Command "[IO.File]::WriteAllText('%ESC_FILE%',[string][char]27,[Text.Encoding]::ASCII)" >nul 2>nul
-  if exist "%ESC_FILE%" (
-    set /p "ESC="<"%ESC_FILE%"
-    del "%ESC_FILE%" >nul 2>nul
-  )
+  for /f "delims=" %%E in ('powershell -NoProfile -Command "[Console]::WriteLine([char]27)"') do set "ESC=%%E"
   if defined ESC (
     set "C_RESET=!ESC![0m"
     set "C_BOLD=!ESC![1m"
@@ -106,6 +101,11 @@ set "chk=!chk:~1!"
 goto port_digits
 
 :port_range
+if "!PORT:~0,1!"=="0" if not "!PORT!"=="0" (
+  set "PORT=!PORT:~1!"
+  goto port_range
+)
+if not "!PORT:~5,1!"=="" goto bad_port
 if !PORT! LSS 1 goto bad_port
 if !PORT! GTR 65535 goto bad_port
 goto port_done
@@ -152,6 +152,7 @@ call :check_port !PORT!
 if not errorlevel 1 goto auto_port_found
 set /a TRIES+=1
 if !TRIES! GEQ 50 goto fail_ports_exhausted
+if !PORT! GEQ 65535 goto fail_ports_exhausted
 set /a PORT+=1
 goto auto_port
 
@@ -175,7 +176,9 @@ goto fail
 echo !C_YELLOW!port !START! is in use, using !PORT! instead.!C_RESET!
 
 :port_free
-set "URL=http://!HOST!:!PORT!/"
+set "URL_HOST=!HOST!"
+if not "!HOST::=!"=="!HOST!" set "URL_HOST=[!HOST!]"
+set "URL=http://!URL_HOST!:!PORT!/"
 
 rem --- banner ----------------------------------------------------------------
 echo(
@@ -196,7 +199,7 @@ if "%OPEN%"=="1" (
 
 rem --- start the server ------------------------------------------------------
 cd /d "%APP_DIR%"
-call node "%SERVER%" --port !PORT! --host !HOST! !EXTRA!
+call node "%SERVER%" --port !PORT! --host "!HOST!" !EXTRA!
 set "EXIT_CODE=!errorlevel!"
 
 echo(

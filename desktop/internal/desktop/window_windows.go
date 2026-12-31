@@ -3,6 +3,7 @@
 package desktop
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,8 +36,12 @@ func Open(opts Options) Result {
 	// puts that folder next to the executable, so a freshly copied binary writes
 	// a directory beside itself on first run, which is the shape security
 	// software watches for. It belongs in the user's local application data.
-	if err := prepareUserDataFolder(userDataFolderName); err != nil {
+	dir, err := prepareUserDataFolder(userDataFolderName)
+	if err != nil {
 		return Result{Err: err}
+	}
+	if opts.Debug {
+		fmt.Fprintln(os.Stderr, "WebView2 数据目录："+dir)
 	}
 	tuneEngine()
 
@@ -51,22 +56,22 @@ func Open(opts Options) Result {
 	// A profile written by a run started at another privilege level cannot be
 	// reused, and neither can one another instance still holds; both are common
 	// on a machine where some shortcuts run elevated. The second attempt
-	// therefore discards the old folder and takes a fresh one, which turns a
+	// therefore takes a fresh folder, which turns a
 	// launch that could only show an error into a working window.
 	if w.Window() == nil || !w.EngineReady() {
 		w.Destroy()
-		shared, _ := userDataFolder()
-		if shared != "" {
-			_ = os.RemoveAll(shared)
-		}
 		fresh := fmt.Sprintf("WebView2-%d", os.Getpid())
-		if err := prepareUserDataFolder(fresh); err != nil {
+		dir, err = prepareUserDataFolder(fresh)
+		if err != nil {
 			return Result{Err: err}
+		}
+		if opts.Debug {
+			fmt.Fprintln(os.Stderr, "WebView2 重试目录："+dir)
 		}
 		w = webview.New(opts.Debug)
 		if w.Window() == nil || !w.EngineReady() {
 			w.Destroy()
-			return Result{Err: errEngine()}
+			return Result{Err: errEngine(dir)}
 		}
 	}
 	defer w.Destroy()
@@ -78,6 +83,29 @@ func Open(opts Options) Result {
 	// its close hook in place before the page boots and closes the window itself.
 	w.Init("window.whitesoftDesktop = true;")
 	installCloseGuard(w, uintptr(w.Window()))
+	pickingFile := false
+	if err := w.Bind("whitesoftPickFile", func(id, mode, suggested string) bool {
+		if pickingFile {
+			return false
+		}
+		pickingFile = true
+		// The dialog runs its own message loop. Start it after the WebView2
+		// WebMessageReceived callback returns, on the same UI thread.
+		w.Dispatch(func() {
+			defer func() { pickingFile = false }()
+			message, _ := json.Marshal(map[string]string{"whiteSoftFilePicker": id})
+			status, err := webview.PickNativeFile(w, opts.URL, string(message), mode, suggested)
+			result := map[string]string{"id": id, "status": status}
+			if err != nil {
+				result["error"] = err.Error()
+			}
+			payload, _ := json.Marshal(result)
+			w.Eval(`window.dispatchEvent(new CustomEvent('whitesoft-file-picker-result', { detail: ` + string(payload) + ` }));`)
+		})
+		return true
+	}); err != nil {
+		return Result{Err: err}
+	}
 	w.Navigate(opts.URL)
 	w.Run()
 	return Result{}
@@ -121,10 +149,6 @@ func userDataFolderFor(name string) (string, error) {
 // %LOCALAPPDATA%\WhiteSoft while the temp folder under the same profile stayed
 // writable. Trying each in turn turns that into a working window.
 func profileRoots() []string {
-	// An explicit choice wins over every guess.
-	if dir := strings.TrimSpace(os.Getenv("WHITESOFT_DATA_DIR")); dir != "" {
-		return []string{dir}
-	}
 	seen := map[string]bool{}
 	var roots []string
 	add := func(dir string) {
@@ -155,27 +179,78 @@ func profileRoots() []string {
 // prepareUserDataFolder creates the profile directory and points the engine at
 // it before the environment is created. Every candidate is tried, and the first
 // one that can actually be written becomes the profile.
-func prepareUserDataFolder(name string) error {
+func prepareUserDataFolder(name string) (string, error) {
+	roots := profileRoots()
+	requested := strings.TrimSpace(os.Getenv("WHITESOFT_DATA_DIR"))
+	dirs := make([]string, 0, len(roots)+2)
+	if requested != "" {
+		dirs = append(dirs, filepath.Join(requested, name))
+	}
+	for _, root := range roots {
+		if requested != "" {
+			// A fallback for an explicit request gets its own profile instead
+			// of opening a different, potentially active default profile.
+			dirs = append(dirs, filepath.Join(root, fmt.Sprintf("%s-fallback-%d", name, os.Getpid())))
+		} else {
+			dirs = append(dirs, filepath.Join(root, name))
+		}
+	}
+	// Older builds gave the built-in loader its own roaming path. Keep an
+	// existing default profile so bookmarks to local boards and preferences
+	// survive the fix, while explicit and retry directories are isolated.
+	if name == userDataFolderName && requested == "" {
+		roaming := os.Getenv("APPDATA")
+		if exe, err := os.Executable(); err == nil && roaming != "" && len(dirs) > 0 {
+			legacy := filepath.Join(roaming, filepath.Base(exe))
+			_, legacyErr := os.Stat(filepath.Join(legacy, "EBWebView"))
+			_, defaultErr := os.Stat(filepath.Join(dirs[0], "EBWebView"))
+			if legacyErr == nil && os.IsNotExist(defaultErr) {
+				dirs = append([]string{legacy}, dirs...)
+			}
+		}
+	}
 	var tried []string
-	for _, root := range profileRoots() {
-		dir := filepath.Join(root, name)
+	for i, candidate := range dirs {
+		dir, err := filepath.Abs(candidate)
+		if err != nil {
+			tried = append(tried, fmt.Sprintf("%s —— %v", candidate, err))
+			continue
+		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			tried = append(tried, fmt.Sprintf("%s —— %v", dir, err))
 			continue
 		}
 		// A directory can exist and still refuse a write, which is the shape
 		// this failure takes on the affected machine.
-		probe := filepath.Join(dir, ".write-test")
-		if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+		if err := probeProfileWrite(dir); err != nil {
 			tried = append(tried, fmt.Sprintf("%s —— %v", dir, err))
 			continue
 		}
-		os.Remove(probe)
-		return os.Setenv("WEBVIEW2_USER_DATA_FOLDER", dir)
+		if err := os.Setenv("WEBVIEW2_USER_DATA_FOLDER", dir); err != nil {
+			return "", err
+		}
+		if requested != "" && i > 0 {
+			fmt.Fprintf(os.Stderr, "指定的 WebView2 数据目录不可写，已使用 %s。原因：%s\n", dir, tried[0])
+		}
+		return dir, nil
 	}
-	return fmt.Errorf("没有任何位置可以用来放 WebView2 数据目录，试过：\n%s\n\n"+
+	return "", fmt.Errorf("没有任何位置可以用来放 WebView2 数据目录，试过：\n%s\n\n"+
 		"可以用 --data-dir 指定一个可写的目录，或者设环境变量 WHITESOFT_DATA_DIR。",
 		strings.Join(tried, "\n"))
+}
+
+func probeProfileWrite(dir string) error {
+	file, err := os.CreateTemp(dir, ".write-test-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString("ok")
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 func webView2Version() string {
@@ -201,14 +276,10 @@ func WebView2Version() string { return webView2Version() }
 // The profile directory is the usual reason: a run that did not exit cleanly
 // still holds it, or it was written by a run started with other privileges, so
 // the engine cannot start and the window stays empty.
-func errEngine() error {
-	dir, _ := userDataFolder()
-	return fmt.Errorf("WebView2 引擎没能启动。\n\n数据目录：%s\n\n"+
-		"删掉这个目录再启动一次通常就好了。它只放缓存，"+
-		"白板本身存在你自己的 .note 文件里，删掉不会丢内容。\n\n"+
-		"如果一直不行，说明当前权限级别用不了这份数据：用管理员身份运行，"+
-		"或反过来用普通权限运行，保持和创建它的那次一致。", dir)
+func errEngine(dir string) error {
+	return fmt.Errorf("WebView2 引擎初始化失败或超时。\n\n已试用独立数据目录：%s", dir)
 }
+
 // tuneEngine trims what the engine keeps and does in the background. The app is
 // a single local page, so the defaults meant for browsing the web are wasted:
 // a disk cache measured in hundreds of megabytes, background network calls and
@@ -221,10 +292,10 @@ func tuneEngine() {
 		return
 	}
 	os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", strings.Join([]string{
-		"--disk-cache-size=33554432",       // 32 MB of HTTP cache instead of the default
-		"--disable-background-networking",  // no phone-home while idle
-		"--disable-component-update",       // the engine is updated by Windows, not per app
+		"--disk-cache-size=33554432",      // 32 MB of HTTP cache instead of the default
+		"--disable-background-networking", // no phone-home while idle
+		"--disable-component-update",      // the engine is updated by Windows, not per app
 		"--disable-sync",
-		"--process-per-site",               // one renderer for the one page we show
+		"--process-per-site", // one renderer for the one page we show
 	}, " "))
 }

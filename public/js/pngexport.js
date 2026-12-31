@@ -46,155 +46,171 @@ function chunk(type, data) {
   return out;
 }
 
-/** Join the byte arrays a compression stream produced, without copying twice. */
-function join(parts) {
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
-}
-
-/**
- * zlib compression of a stream of bytes, through the platform if it has one.
- *
- * `CompressionStream('deflate')` produces the zlib wrapper PNG asks for, and it
- * runs off the main thread; the vendored fflate is the fallback for a browser
- * without it, at the price of holding everything until the end.
- */
 class Deflater {
-  constructor() {
+  constructor(Zlib) {
     this.parts = [];
-    this.raw = null;
-    this.writer = null;
-    if (typeof CompressionStream === 'function') {
-      this.stream = new CompressionStream('deflate');
-      this.writer = this.stream.writable.getWriter();
+    if (Zlib) {
+      this.fallback = new Zlib({ level: 6 }, (bytes) => {
+        if (bytes.length) this.parts.push(bytes);
+      });
+    } else {
+      const stream = new CompressionStream('deflate');
+      this.writer = stream.writable.getWriter();
       this.draining = (async () => {
-        const reader = this.stream.readable.getReader();
+        const reader = stream.readable.getReader();
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
           this.parts.push(value);
         }
       })();
-    } else {
-      this.raw = [];
+      this.draining.catch(() => {});
     }
   }
 
   async write(bytes) {
-    if (!this.writer) { this.raw.push(bytes.slice()); return; }
+    if (this.fallback) { this.fallback.push(bytes); return; }
     await this.writer.write(bytes);
   }
 
   async finish() {
-    if (!this.writer) {
-      const mod = await import('./zipread.js');
-      const fflate = await mod.loadFflate();
-      return fflate.zlibSync(join(this.raw), { level: 6 });
+    if (this.fallback) {
+      this.fallback.push(new Uint8Array(), true);
+    } else {
+      await this.writer.close();
+      await this.draining;
     }
-    await this.writer.close();
-    await this.draining;
-    return join(this.parts);
+    return this.parts;
+  }
+
+  async abort() {
+    if (this.writer) await this.writer.abort().catch(() => {});
   }
 }
 
 /**
- * Paint a page in tiles and encode the result as a PNG.
+ * Paint a page in tiles and encode its PNG-filtered rows as a zlib stream.
  *
  * @param {object} opts
  * @param {number} opts.width  output width in pixels
  * @param {number} opts.height output height in pixels
- * @param {(x:number, y:number, w:number, h:number) => Promise<CanvasImageSource>} opts.paint
+ * @param {Function} opts.paint
  *   paints the given rectangle of the output, in output pixels; the rectangle
- *   may extend past the image edges, in which case those pixels are ignored
+ *   can return either a canvas or its RGBA pixels
  * @param {number} [opts.tileWidth] how wide one painted tile is, default 2048
  * @param {number} [opts.bandHeight] how many rows are assembled before they are
  *   compressed, default 512
  * @param {number} [opts.margin] extra pixels painted around a tile so that
  *   shadows and antialiasing cross the seam, default 96
+ * @param {number} [opts.channels] 4 for RGBA (the default), 3 for opaque RGB
+ *   (what the PDF image XObject embeds directly)
  * @param {(done:number, total:number) => void} [opts.onProgress]
- * @returns {Promise<Blob>}
+ * @returns {Promise<{width:number, height:number, channels:number, parts:Uint8Array[]}>}
  */
-export async function encodePng({
-  width, height, paint, tileWidth = 2048, bandHeight = 512, margin = 96, onProgress = null,
+export async function encodeImageRaster({
+  width, height, paint, tileWidth = 2048, bandHeight = 512, margin = 96, channels = 4, onProgress = null,
 }) {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
+  if (channels !== 4 && channels !== 3) throw new Error('PNG channels must be 3 or 4');
+  if (![w, h, tileWidth, bandHeight, margin].every(Number.isSafeInteger)
+    || w > 0x7fffffff || h > 0x7fffffff || tileWidth < 1 || bandHeight < 1 || margin < 0) {
+    throw new Error('PNG 尺寸无效');
+  }
+  const stride = w * channels + 1;
+  bandHeight = Math.min(bandHeight, Math.max(1, Math.floor((8 << 20) / stride)));
   const cols = Math.ceil(w / tileWidth);
   const bands = Math.ceil(h / bandHeight);
   const rows = Math.min(bandHeight, h);
 
-  const deflate = new Deflater();
-  const band = new Uint8Array(w * rows * 4);
-  const scanlines = new Uint8Array((w * 4 + 1) * rows);
-  let prev = new Uint8Array(w * 4); // the row above the band, for the Up filter
-  let done = 0;
-
-  for (let bi = 0; bi < bands; bi++) {
-    const y0 = bi * bandHeight;
-    const bandRows = Math.min(bandHeight, h - y0);
-    // 1. paint every tile that overlaps this band, into the band buffer
-    for (let ci = 0; ci < cols; ci++) {
-      const x0 = ci * tileWidth;
-      const tileW = Math.min(tileWidth, w - x0);
-      // Clip the margin at the image edges: nothing is painted outside them.
-      const left = Math.min(margin, x0);
-      const top = Math.min(margin, y0);
-      const right = Math.min(margin, w - (x0 + tileW));
-      const bottom = Math.min(margin, h - (y0 + bandRows));
-      const cw = tileW + left + right;
-      const ch = bandRows + top + bottom;
-      const source = await paint(x0 - left, y0 - top, cw, ch);
-      const pixels = source.getContext
-        ? source.getContext('2d').getImageData(0, 0, cw, ch).data
-        : source;
-      for (let r = 0; r < bandRows; r++) {
-        const from = ((top + r) * cw + left) * 4;
-        band.set(pixels.subarray(from, from + tileW * 4), (r * w + x0) * 4);
-      }
-    }
-
-    // 2. filter the band and hand it to the compressor
-    let at = 0;
-    for (let r = 0; r < bandRows; r++) {
-      const row = band.subarray(r * w * 4, (r + 1) * w * 4);
-      const above = r === 0 ? prev : band.subarray((r - 1) * w * 4, r * w * 4);
-      const first = y0 + r === 0;
-      // Up (2) makes the empty stretches of a whiteboard compress to nothing;
-      // the first row of the image has nothing above it and stays unfiltered.
-      scanlines[at++] = first ? 0 : 2;
-      for (let i = 0; i < row.length; i++) {
-        scanlines[at++] = first ? row[i] : (row[i] - above[i]) & 0xff;
-      }
-    }
-    await deflate.write(scanlines.subarray(0, at));
-    // The band buffer is about to be refilled, so the row the next band
-    // compares against has to survive it.
-    prev = band.slice((bandRows - 1) * w * 4, bandRows * w * 4);
-
-    done = y0 + bandRows;
-    if (onProgress) onProgress(done, h);
+  const band = new Uint8Array(stride * rows);
+  const previous = new Uint8Array(stride);
+  const lastRow = new Uint8Array(stride);
+  let Zlib;
+  if (typeof CompressionStream !== 'function') {
+    const { loadFflate } = await import('./zipread.js');
+    ({ Zlib } = await loadFflate());
   }
+  const deflate = new Deflater(Zlib);
 
-  const idat = await deflate.finish();
+  try {
+    for (let bi = 0; bi < bands; bi++) {
+      const y0 = bi * bandHeight;
+      const bandRows = Math.min(bandHeight, h - y0);
+      for (let ci = 0; ci < cols; ci++) {
+        const x0 = ci * tileWidth;
+        const tileW = Math.min(tileWidth, w - x0);
+        const left = Math.min(margin, x0);
+        const top = Math.min(margin, y0);
+        const right = Math.min(margin, w - (x0 + tileW));
+        const bottom = Math.min(margin, h - (y0 + bandRows));
+        const cw = tileW + left + right;
+        const ch = bandRows + top + bottom;
+        const source = await paint(x0 - left, y0 - top, cw, ch);
+        const canvas = typeof source?.getContext === 'function';
+        const pixels = canvas
+          ? source.getContext('2d').getImageData(left, top, tileW, bandRows).data : source;
+        if (pixels?.length !== (canvas ? tileW * bandRows : cw * ch) * 4) {
+          throw new Error('绘制的 PNG 图块尺寸不正确');
+        }
+        for (let r = 0; r < bandRows; r++) {
+          const from = (canvas ? r * tileW : (top + r) * cw + left) * 4;
+          let at = r * stride + 1 + x0 * channels;
+          if (channels === 4) {
+            band.set(pixels.subarray(from, from + tileW * 4), at);
+          } else {
+            for (let p = from; p < from + tileW * 4; p += 4) {
+              band[at++] = pixels[p];
+              band[at++] = pixels[p + 1];
+              band[at++] = pixels[p + 2];
+            }
+          }
+        }
+      }
+      const end = stride * bandRows;
+      lastRow.set(band.subarray(end - stride, end));
+      // Work from the bottom up: each row above is still unfiltered.
+      for (let at = end - stride; at >= stride; at -= stride) {
+        band[at] = 2;
+        for (let i = at + 1; i < at + stride; i++) band[i] -= band[i - stride];
+      }
+      band[0] = y0 ? 2 : 0;
+      if (y0) for (let i = 1; i < stride; i++) band[i] -= previous[i];
+      previous.set(lastRow);
+      await deflate.write(band.subarray(0, end));
+      if (onProgress) {
+        onProgress(y0 + bandRows, h);
+        if (bi + 1 < bands) await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    return { width: w, height: h, channels, parts: await deflate.finish() };
+  } catch (err) {
+    await deflate.abort();
+    throw err;
+  }
+}
 
+export async function encodePng(options) {
+  return pngBlob(await encodeImageRaster(options));
+}
+
+export function pngBlob({ width, height, channels, parts }) {
   const ihdr = new Uint8Array(13);
   const dv = new DataView(ihdr.buffer);
-  dv.setUint32(0, w);
-  dv.setUint32(4, h);
+  dv.setUint32(0, width);
+  dv.setUint32(4, height);
   ihdr[8] = 8;  // bit depth
-  ihdr[9] = 6;  // colour type: truecolour with alpha
+  ihdr[9] = channels === 4 ? 6 : 2;  // truecolour, with or without alpha
   ihdr[10] = 0; // deflate
   ihdr[11] = 0; // adaptive filtering
   ihdr[12] = 0; // no interlace
 
   // IDAT chunks are capped at 8 MB so no single chunk length is unusual.
   const pieces = [SIGNATURE, chunk('IHDR', ihdr)];
-  for (let at2 = 0; at2 < idat.length; at2 += 8 << 20) {
-    pieces.push(chunk('IDAT', idat.subarray(at2, Math.min(at2 + (8 << 20), idat.length))));
+  for (const part of parts) {
+    for (let start = 0; start < part.length; start += 8 << 20) {
+      pieces.push(chunk('IDAT', part.subarray(start, start + (8 << 20))));
+    }
   }
   pieces.push(chunk('IEND', new Uint8Array(0)));
   return new Blob(pieces, { type: 'image/png' });
