@@ -49,6 +49,7 @@ export class Editor {
     this.history.onChange = (action) => this.#historyChanged(action);
     this.doc = createDocument();
     this.pageIndex = 0;
+    this._visitedPage = this.page;
     // One camera for the whole document: the zoom is global, so changing it on
     // one page changes it on every page; only the scroll position moves.
     this.camera = { x: 0, y: 0, zoom: DEFAULT_ZOOM };
