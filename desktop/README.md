@@ -126,14 +126,17 @@ Windows Defender 等产品可能把刚编译出来的 `whitesoft.exe` 判成威�
 
 ## 测试
 
+本地测试文件位于仓库根目录的 `test/`。在 `desktop/` 目录下运行以下命令。
+
 ```powershell
-go test ./...                     # 服务、健康检查、模块与 vendor、Range、越权路径、端口顺延
-node test/godesk-test.mjs http://127.0.0.1:8787/   # 界面冒烟
-node test/shell-test.mjs http://127.0.0.1:8787/    # 编辑器外壳：菜单栏、标签栏、多白板
-node test/opentab-test.mjs http://127.0.0.1:8787/  # 打开 .note 落在新标签
-node test/patch-test.mjs http://127.0.0.1:8787/    # 局部重绘与整页重绘像素一致
-node test/perf-real.mjs http://127.0.0.1:8787/     # 落笔开销
-node test/window-test.mjs 8830 .\whitesoft.exe 9333  # 真窗口，需要可交互的桌面会话
+go test '-overlay=../test/go-overlay.json' ./...   # 服务、健康检查、模块与 vendor、Range、越权路径、端口顺延
+node ../test/audit-regressions.mjs                 # 自动启动服务并运行浏览器回归测试
+node ../test/desktop/godesk-test.mjs http://127.0.0.1:8787/   # 界面冒烟
+node ../test/desktop/shell-test.mjs http://127.0.0.1:8787/    # 菜单栏、标签栏、多白板
+node ../test/desktop/opentab-test.mjs http://127.0.0.1:8787/  # 在新标签页打开 .note
+node ../test/desktop/patch-test.mjs http://127.0.0.1:8787/    # 局部重绘与整页重绘像素一致
+node ../test/desktop/perf-real.mjs http://127.0.0.1:8787/     # 落笔开销
+node ../test/desktop/window-test.mjs                         # 通过 WebView2 CDP 测试桌面窗口
 ```
 
-除 `go test` 之外都需要 Chrome，通过 CDP 驱动。
+浏览器测试需要本机安装 Chrome。桌面窗口测试需要可交互的桌面会话。

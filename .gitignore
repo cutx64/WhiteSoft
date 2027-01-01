@@ -6,10 +6,8 @@ node_modules/
 .cache/
 .xdg/
 
-# Tests are local only: the browser suites in test/ and the Go *_test.go files
-# are kept on disk but never published, so the repository stays product-only.
-test/
-*_test.go
+# Local test suites and fixtures.
+/test/
 
 # Scratch workspaces / generated suite copies used when verifying against an
 # isolated server (never part of the repository)
