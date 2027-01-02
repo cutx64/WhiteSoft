@@ -8,6 +8,7 @@
 import { Rect, rectFromPoints, distToSegment } from './geometry.js';
 import { argbToRgba, clamp } from './util.js';
 import { penPath } from './inkpath.js';
+import { hasPdfRaster } from './pdfmanager.js';
 import {
   T, POLYGON_SHAPES, IS_OBJECT, elementPoints, localBounds, gradientById,
   fontString, wrapText, LINE_HEIGHT, ellipsePointsFromRect, stickyCornerRadius,
@@ -34,17 +35,29 @@ const DIRECT_MAGNIFY = 1.1;
 /** How far a stroke may paint outside its own bounds, in world units. */
 const MAX_STROKE_REACH = 32;
 
+function drawPdfRaster(ctx, bitmap, bounds, area) {
+  const sx = bitmap.width / bounds.w, sy = bitmap.height / bounds.h;
+  // Include neighbouring source pixels so the filter stays continuous at
+  // the edge of the viewport or a patch to the scene cache.
+  const x = Math.max(0, Math.floor((area.left - bounds.x) * sx) - 2);
+  const y = Math.max(0, Math.floor((area.top - bounds.y) * sy) - 2);
+  const w = Math.min(bitmap.width, Math.ceil((area.right - bounds.x) * sx) + 2) - x;
+  const h = Math.min(bitmap.height, Math.ceil((area.bottom - bounds.y) * sy) + 2) - y;
+  if (w <= 0 || h <= 0) return;
+  ctx.drawImage(bitmap, x, y, w, h, bounds.x + x / sx, bounds.y + y / sy, w / sx, h / sy);
+}
+
 function drawPdfBackdrop(ctx, pages, area, zoom, smoothing) {
   for (const frame of pages || []) {
     const bounds = Rect.parse(frame.bounds);
-    if (!bounds.intersects(area)) continue;
+    if (!(bounds.w > 0 && bounds.h > 0) || !bounds.intersects(area)) continue;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = smoothing;
-    const detail = frame.detail;
+    const detail = hasPdfRaster(frame.detail?.bitmap) ? frame.detail : null;
     const visible = Rect.fromLTRB(Math.max(area.left, bounds.left), Math.max(area.top, bounds.top),
       Math.min(area.right, bounds.right), Math.min(area.bottom, bounds.bottom));
     if (!detail?.bounds.containsRect(visible)) {
-      if (frame.bitmap) ctx.drawImage(frame.bitmap, bounds.x, bounds.y, bounds.w, bounds.h);
+      if (hasPdfRaster(frame.bitmap)) drawPdfRaster(ctx, frame.bitmap, bounds, visible);
       else {
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(bounds.x, bounds.y, bounds.w, bounds.h);
@@ -55,7 +68,7 @@ function drawPdfBackdrop(ctx, pages, area, zoom, smoothing) {
     }
     if (detail?.bounds.intersects(area)) {
       const b = detail.bounds;
-      ctx.drawImage(detail.bitmap, b.x, b.y, b.w, b.h);
+      drawPdfRaster(ctx, detail.bitmap, b, visible);
     }
   }
 }
@@ -775,12 +788,10 @@ export function drawGridBackground(ctx, rect, bg) {
  * Scene renderer with a world-space cache
  * ------------------------------------------------------------------ */
 export class SceneRenderer {
-  constructor(canvas) {
+  constructor(canvas, onRestore) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
-    // The cache holds *elements only*, as a transparent world-space raster.
-    // The page colour, background pattern and PDF backdrop are cheap enough to
-    // draw every frame, which keeps them out of the expensive rebuild path.
+    // The world-space raster holds the page background and committed elements.
     this.cache = document.createElement('canvas');
     this.cacheCtx = this.cache.getContext('2d');
     this.cacheValid = false;
@@ -796,6 +807,7 @@ export class SceneRenderer {
     /** WeakMap<element, {sig: string, body: Path2D, dots: Path2D}> */
     this.pathCache = new WeakMap();
     this.paintBounds = new WeakMap();
+    this.directBounds = null;
     /**
      * Parts of the cached raster that changed, in world units.
      *
@@ -806,12 +818,21 @@ export class SceneRenderer {
      * this away and rebuilds the raster from scratch.
      */
     this.dirty = [];
+    if (onRestore) {
+      const restore = () => {
+        this.invalidate();
+        onRestore();
+      };
+      this.canvas.addEventListener('contextrestored', restore);
+      this.cache.addEventListener('contextrestored', restore);
+    }
   }
 
   /** Hard invalidation: the content changed, rebuild before the next paint. */
   invalidate() {
     this.cacheValid = false;
     this.dirty.length = 0;
+    this.directBounds = null;
   }
 
   /**
@@ -824,6 +845,7 @@ export class SceneRenderer {
    */
   invalidateRegion(rect) {
     if (!rect || !(rect.w > 0) || !(rect.h > 0)) { this.invalidate(); return; }
+    this.directBounds = null;
     this.dirty.push(rect instanceof Rect ? rect : new Rect(rect.x, rect.y, rect.w, rect.h));
     // A pile of regions costs more to merge and patch than one clean rebuild.
     if (this.dirty.length > 24) this.invalidate();
@@ -991,7 +1013,8 @@ export class SceneRenderer {
     };
     // A stroke paints half its width outside its bounds, so the culling box is
     // grown before anything is picked.
-    this.#drawVisible(ctx, s, env, viewWorld);
+    const bounds = s.paintBounds || this.#directPaintBounds(s);
+    this.#drawVisible(ctx, s, env, viewWorld, false, bounds);
 
     if (Array.isArray(s.live)) { for (const e of s.live) drawElement(ctx, e, env); }
     else if (s.live) drawElement(ctx, s.live, env);
@@ -1153,10 +1176,26 @@ export class SceneRenderer {
     return true;
   }
 
-  #drawVisible(ctx, scene, env, area, patch = false) {
+  #directPaintBounds({ page, version }) {
+    // During a pan the committed geometry is stable even if each frame
+    // reveals different strokes. Measure each one once for that version.
+    if (version == null) return null;
+    if (this.directBounds?.page !== page || this.directBounds.version !== version) {
+      const items = [];
+      for (const element of page.elements) {
+        if (element.hidden) continue;
+        const bounds = element.type === T.TEXT && !element.fill ? null : elementPaintBounds(element);
+        items.push({ element, bounds });
+      }
+      this.directBounds = { page, version, items };
+    }
+    return this.directBounds.items;
+  }
+
+  #drawVisible(ctx, scene, env, area, patch = false, paintBounds = scene.paintBounds) {
     const reach = area.expand(MAX_STROKE_REACH);
-    if (scene.paintBounds) {
-      for (const { element, bounds } of scene.paintBounds) {
+    if (paintBounds) {
+      for (const { element, bounds } of paintBounds) {
         if (!bounds || bounds.intersects(reach)) drawElement(ctx, element, env);
       }
       return;

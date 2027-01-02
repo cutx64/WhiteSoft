@@ -57,7 +57,7 @@ export class InlineEditor {
     const commit = (save) => this.commit(save);
     ta.addEventListener('keydown', (ev) => {
       ev.stopPropagation();
-      if (ev.key === 'Escape') { ev.preventDefault(); commit(false); }
+      if (ev.key === 'Escape') { ev.preventDefault(); commit(true); }
       else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); commit(true); }
     });
     ta.addEventListener('input', () => {

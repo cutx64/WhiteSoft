@@ -12,7 +12,7 @@ import {
 import { SceneRenderer, screenToWorld, worldToScreen, elementPaintBounds } from './render.js';
 import { History } from './history.js';
 import { ResourceStore, pageImageNames } from './resources.js';
-import { PdfManager } from './pdfmanager.js';
+import { hasPdfRaster, PdfManager } from './pdfmanager.js';
 import { createDocument, createPage } from './document.js';
 import { TOOLS } from './tools.js';
 import { subscribeRasters } from './mathtext.js';
@@ -35,7 +35,7 @@ export class Editor {
   constructor(canvas, host) {
     this.canvas = canvas;
     this.host = host;               // element that receives the DOM overlays
-    this.renderer = new SceneRenderer(canvas);
+    this.renderer = new SceneRenderer(canvas, () => this.requestRender());
     this.resources = new ResourceStore();
     this.pdf = new PdfManager();
     this.history = new History();
@@ -389,6 +389,16 @@ export class Editor {
     const { x, y, zoom } = this.camera;
     const { w, h } = this.view;
     let viewport = this._pdfViewport;
+    if (viewport?.pdf !== pdf) {
+      pdf.onRasterLost = (bitmap) => {
+        if (this.pdf !== pdf) return;
+        if (this._pdfRequest) this._pdfRequest.rasterLost = true;
+        else if (!this._pdfPages?.some((frame) => frame.bitmap === bitmap || frame.detail?.bitmap === bitmap)) return;
+        this._pdfKey = null;
+        this.renderer.invalidate();
+        this.requestRender();
+      };
+    }
     if (viewport?.pdf !== pdf || viewport.frames !== frames || viewport.x !== x || viewport.y !== y
       || viewport.zoom !== zoom || viewport.scale !== scale || viewport.w !== w || viewport.h !== h) {
       const view = new Rect(x, y, w / zoom, h / zoom);
@@ -403,25 +413,38 @@ export class Editor {
     const now = performance.now();
     const inking = this.mode === 'draw' && (this.tool === 'pen' || this.tool === 'highlighter');
     const inkSettling = now - (this._lastInkFinish ?? -Infinity) < 120;
-    if ((inking || inkSettling) && this._pdfPages?.some((frame) => frame.bitmap)) {
+    const hasVisiblePreviews = plans.every(({ frame, width }, i) => {
+      const old = this._pdfPages?.[i];
+      return !width || (old?.pageNumber === frame.pageNumber && old.bounds === frame.bounds && hasPdfRaster(old.bitmap));
+    });
+    if ((inking || inkSettling) && hasVisiblePreviews) {
       this._pdfDeferredForInk = true;
       if (!inking && !this._settleTimer) this.#scheduleSettleRender();
       return;
     }
     // Show the first detailed view promptly and reuse it during follow-up motion.
     const changingCamera = now - (this._lastCameraChange ?? -Infinity) < 120;
-    if (changingCamera && plans.some((plan) => plan.detail) && this._pdfPages?.some((frame) => frame.detail)) return;
+    if (changingCamera && hasVisiblePreviews && plans.some((plan) => plan.detail)
+      && this._pdfPages?.some((frame) => hasPdfRaster(frame.detail?.bitmap))) return;
     this._pdfDeferredForInk = false;
     const request = { page };
     this._pdfRequest = request;
     const stillCurrent = () => this._pdfRequest === request && this.page === page
       && page.pdfPages === frames && this.pdf === pdf;
-    pdf.bitmapsForViewport(plans, this._pdfPages, stillCurrent)
+    let previewShown = false;
+    const showRasters = (list) => {
+      if (!stillCurrent() || this._pdfPages === list) return;
+      this._pdfPages = list;
+      if (!hasVisiblePreviews && !previewShown) this.renderer.invalidate();
+      else this.renderer.markStale();
+      previewShown = true;
+      this.requestRender();
+    };
+    pdf.bitmapsForViewport(plans, this._pdfPages, stillCurrent, showRasters)
       .then((list) => {
         if (!stillCurrent()) return;
-        this._pdfPages = list;
-        this._pdfKey = key;
-        this.renderer.markStale();
+        showRasters(list);
+        if (!request.rasterLost) this._pdfKey = key;
         this.#checkBlankBackdrop(page, frames, pdf, list).catch(console.warn);
       })
       .catch((error) => { if (stillCurrent()) this._pdfKey = key; console.warn(error); })
@@ -541,7 +564,7 @@ export class Editor {
    * if that changes how the page should be displayed.  Runs once per PDF page.
    */
   async #checkBlankBackdrop(page, frames, pdf, rasters) {
-    if (page._blankProbe === frames || rasters.some((frame) => !frame.bitmap)) return;
+    if (page._blankProbe === frames || rasters.some((frame) => !hasPdfRaster(frame.bitmap))) return;
     page._blankProbe = frames;
     let blank = true;
     for (const { pageNumber, bitmap } of rasters) {

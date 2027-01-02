@@ -10,7 +10,14 @@ const STANDARD_FONTS_URL = new URL('../vendor/pdfjs/standard_fonts/', import.met
 
 const MAX_CACHE_ENTRIES = 24;
 const MAX_CACHE_PIXELS = 32 * 1024 * 1024;
+const MAX_VIEWPORT_PAGE_PIXELS = 4 * 1024 * 1024;
+const MAX_RETAINED_PDF_PAGES = 3;
 const RASTER_WIDTHS = [96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384];
+const lostRasters = new WeakSet();
+
+export function hasPdfRaster(bitmap) {
+  return !!bitmap && !lostRasters.has(bitmap);
+}
 
 /**
  * A ceiling for one PDF raster, so a request can never be absurd.
@@ -32,9 +39,9 @@ function rasterWidth(targetWidth) {
 }
 
 /** The largest scale whose whole-page raster stays under the ceiling. */
-function ceilingScale(base) {
+function ceilingScale(base, maxArea) {
   const byDim = MAX_RASTER_DIM / Math.max(base.width, base.height);
-  const byArea = Math.sqrt(MAX_RASTER_AREA / (base.width * base.height));
+  const byArea = Math.sqrt(maxArea / (base.width * base.height));
   return Math.min(byDim, byArea);
 }
 
@@ -61,6 +68,7 @@ export class PdfManager {
     this.cachePixels = 0;
     this.cache = new Map();
     this.loading = new Map();
+    this.recentPages = new Map();
     this.pageSizes = new Map();
     /** @type {Map<number, boolean>} pageNumber -> "this page is blank white" */
     this.blankPages = new Map();
@@ -109,6 +117,7 @@ export class PdfManager {
     this.loadingTask = null;
     this.doc = null; this.docKey = null; this.pageCount = 0;
     this.cache.clear(); this.loading.clear(); this.pageSizes.clear();
+    this.recentPages.clear();
     this.cachePixels = 0;
     this.blankPages.clear();
     if (task) { try { await task.destroy(); } catch {} }
@@ -165,7 +174,7 @@ export class PdfManager {
     return this.#getRaster(pageNumber, `page:${width}`, width, null);
   }
 
-  async #getRaster(pageNumber, variant, width, detail) {
+  async #getRaster(pageNumber, variant, width, detail, maxArea = MAX_RASTER_AREA) {
     const doc = this.doc;
     if (!doc) return null;
     const key = `${pageNumber}@${variant}`;
@@ -180,7 +189,7 @@ export class PdfManager {
     const job = (async () => {
       const page = await doc.getPage(pageNumber);
       const base = page.getViewport({ scale: 1 });
-      let scale = detail ? width / base.width : Math.min(width / base.width, ceilingScale(base));
+      let scale = detail ? width / base.width : Math.min(width / base.width, ceilingScale(base, maxArea));
       try {
         for (let attempt = 0; attempt < 6 && this.doc === doc; attempt++, scale /= 2) {
           const vp = page.getViewport({ scale });
@@ -188,7 +197,7 @@ export class PdfManager {
           canvas.width = Math.max(1, Math.ceil(vp.width * (detail?.w ?? 1)));
           canvas.height = Math.max(1, Math.ceil(vp.height * (detail?.h ?? 1)));
           try {
-            const ctx = canvas.getContext('2d', { alpha: false });
+            const ctx = canvas.getContext('2d');
             if (!ctx) throw new Error('无法分配 PDF 画布');
             const transform = detail ? [
               canvas.width / (vp.width * detail.w), 0, 0, canvas.height / (vp.height * detail.h),
@@ -196,7 +205,14 @@ export class PdfManager {
             ] : undefined;
             await page.render({ canvasContext: ctx, viewport: vp, transform, intent: 'display' }).promise;
             if (this.doc !== doc) return null;
-            if (!ctx.getImageData(0, 0, 1, 1).data[3]) throw new Error('PDF 画布不可读');
+            if (ctx.isContextLost?.() || !ctx.getImageData(0, 0, 1, 1).data[3]) {
+              throw new Error('PDF 画布不可读');
+            }
+            canvas.addEventListener('contextlost', () => {
+              lostRasters.add(canvas);
+              this.#dropRaster(key, canvas);
+              if (this.doc === doc) this.onRasterLost?.(canvas);
+            }, { once: true });
             this.cache.set(key, canvas);
             this.cachePixels += canvas.width * canvas.height;
             this.#evict();
@@ -209,7 +225,7 @@ export class PdfManager {
         }
         return null;
       } finally {
-        if (this.doc === doc) page.cleanup();
+        if (this.doc === doc) this.#retainPage(pageNumber, page);
       }
     })();
     this.loading.set(key, job);
@@ -220,9 +236,24 @@ export class PdfManager {
   #evict() {
     for (const [key, canvas] of this.cache) {
       if (this.cache.size <= MAX_CACHE_ENTRIES && this.cachePixels <= MAX_CACHE_PIXELS) break;
-      this.cache.delete(key);
-      this.cachePixels -= canvas.width * canvas.height;
+      this.#dropRaster(key, canvas);
     }
+  }
+
+  #dropRaster(key, canvas) {
+    if (this.cache.get(key) !== canvas) return;
+    this.cache.delete(key);
+    this.cachePixels -= canvas.width * canvas.height;
+  }
+
+  #retainPage(pageNumber, page) {
+    // Nearby detail requests use the same parsed PDF operators and images.
+    this.recentPages.delete(pageNumber);
+    this.recentPages.set(pageNumber, page);
+    if (this.recentPages.size <= MAX_RETAINED_PDF_PAGES) return;
+    const [oldNumber, oldPage] = this.recentPages.entries().next().value;
+    this.recentPages.delete(oldNumber);
+    oldPage.cleanup();
   }
 
   /** At a deep zoom keep a small whole-page preview and rasterise the visible region. */
@@ -233,8 +264,7 @@ export class PdfManager {
       const height = width * bounds.h / bounds.w;
       if (!(bounds.w > 0 && bounds.h > 0)) return { frame, width, key: width };
       if (!bounds.intersects(view)) return { frame, key: 'offscreen' };
-      const screenPixels = view.w * view.h * scale * scale;
-      if (width * height <= Math.max(4 * 1024 * 1024, 3 * screenPixels)
+      if (width * height <= MAX_VIEWPORT_PAGE_PIXELS
         && Math.max(width, height) <= 6144) return { frame, width, key: width };
 
       // Pan in half-viewport steps. The extra margin keeps the high-resolution
@@ -260,23 +290,40 @@ export class PdfManager {
     return { plans, key: plans.map(({ frame, key }) => `${frame.pageNumber}:${frame.bounds}@${key}`).join('|') };
   }
 
-  async bitmapsForViewport(plans, previous, isCurrent) {
-    const out = [];
+  async bitmapsForViewport(plans, previous, isCurrent, showPreview) {
+    const preview = [];
+    const cached = new Set(this.cache.values());
+    let newPreview = false;
     for (let i = 0; i < plans.length && isCurrent(); i++) {
-      const { frame, width, detail, detailBounds, detailWidth, key } = plans[i];
+      const { frame, width, detail } = plans[i];
       const old = previous?.[i];
       const sameFrame = old?.pageNumber === frame.pageNumber && old.bounds === frame.bounds;
-      let bitmap = sameFrame ? old.bitmap : null;
-      let detailBitmap = null;
+      const fallback = sameFrame && hasPdfRaster(old.bitmap) ? old.bitmap : null;
+      const oldDetail = sameFrame && hasPdfRaster(old.detail?.bitmap) ? old.detail : null;
+      // Keep an offscreen preview only while the bounded LRU still owns it.
+      let bitmap = width || cached.has(fallback) ? fallback : null;
       try {
         if (width && (!detail || !bitmap || bitmap.width > width)) {
-          bitmap = await this.getPageBitmap(frame.pageNumber, width) || bitmap;
+          bitmap = await this.#getRaster(frame.pageNumber, `viewport:${width}`, width, null, MAX_VIEWPORT_PAGE_PIXELS) || bitmap;
         }
-        if (detail && isCurrent()) detailBitmap = await this.#getRaster(frame.pageNumber, key, detailWidth, detail);
       } catch (err) {
         console.warn('pdf render failed', frame.pageNumber, err);
       }
-      out.push({ ...frame, bitmap, detail: detailBitmap ? { bitmap: detailBitmap, bounds: detailBounds } : null });
+      if (bitmap && bitmap !== fallback) newPreview = true;
+      preview.push({ ...frame, bitmap, detail: detail ? oldDetail : null });
+    }
+    if (!isCurrent() || !plans.some((plan) => plan.detail)) return preview;
+    if (newPreview) showPreview(preview);
+    const out = preview.slice();
+    for (let i = 0; i < plans.length && isCurrent(); i++) {
+      const { frame, detail, detailBounds, detailWidth, key } = plans[i];
+      if (!detail) continue;
+      try {
+        const bitmap = await this.#getRaster(frame.pageNumber, key, detailWidth, detail);
+        if (bitmap) out[i] = { ...out[i], detail: { bitmap, bounds: detailBounds } };
+      } catch (err) {
+        console.warn('pdf render failed', frame.pageNumber, err);
+      }
     }
     return out;
   }
